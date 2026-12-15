@@ -1,0 +1,12 @@
+PyQt6>=6.5.0
+numpy>=1.24.0
+scikit-learn>=1.3.0
+opencv-python>=4.8.0
+Pillow>=10.0.0
+insightface>=0.7.3
+
+# Choose ONE of the following ONNX Runtime packages:
+# For NVIDIA CUDA GPU acceleration (recommended if you have an NVIDIA GPU + CUDA):
+# onnxruntime-gpu>=1.16.0
+# For CPU-only execution (default):
+onnxruntime>=1.16.0
