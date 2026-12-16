@@ -57,6 +57,10 @@
 3. The first time you save tags back to your photo files, if ExifTool is not yet installed, the app will offer to install it for you automatically.
 
 ### Run from Source
+
+<details>
+<summary>Install and Run from Source</summary>
+
 **Requirements:** Python **3.10+** (64-bit) and [ExifTool](https://exiftool.org/) (needed to write tags back to photo files; reading existing tags works even without it). A dedicated GPU (NVIDIA, AMD, or Intel on Windows; NVIDIA CUDA on Linux) speeds up scanning, with automatic fallback to CPU.
 
 #### Windows
@@ -78,6 +82,8 @@ chmod +x "Install (Linux & macOS).sh" "Run (Linux & macOS).sh"
 - **Windows:** `winget install --id OliverBetz.ExifTool -e`
 - **macOS:** `brew install exiftool`
 - **Linux (Debian/Ubuntu):** `sudo apt install libimage-exiftool-perl`
+
+</details>
 
 ---
 
