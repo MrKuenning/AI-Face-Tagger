@@ -1,9 +1,9 @@
-# AI Face Tagger v1.1 (Picasa-Style Desktop App)
+# AI Face Tagger v1.1 (Picasa Like Face Tagging)
 
-A PyQt6 desktop application replicating Picasa's face detection, clustering, adaptive people-suggestion, and safe timestamp-preserving metadata-tagging workflow for large local photo libraries.
+A PyQt6 desktop application replicating Picasa's face detection, clustering, adaptive people-suggestion. It uses universal standard face tag metadata preserves the file timestamps.
 
 ## Highlights
-- **GPU & CPU Acceleration (`InsightFace buffalo_l`):** Supports **NVIDIA CUDA 13** (RTX 50-series / Blackwell), **NVIDIA CUDA 12**, **Windows DirectML**, and **CPU** with an isolated GPU safety probe and automatic fallback.
+- **GPU & CPU Acceleration (`InsightFace buffalo_l`):** Can be GPU accelerated (**NVIDIA CUDA 13** for RTX 50-series / Blackwell, **NVIDIA CUDA 12**, and **Windows DirectML**) with an isolated GPU safety probe and automatic fallback, while still running decently on **CPU-only** systems.
 - **SQLite `faces.db` + `thumbs.db`:** Stores 512-D embeddings in `.cache/faces.db` and cropped face thumbnails in `.cache/thumbs.db` (zero loose `.jpg` clutter). Learned face embeddings persist even if you remove a folder.
 - **Adaptive Suggestions & Clustering (Zero Retraining):** Vectorized NumPy hybrid cosine similarity (`65% max + 35% top-3 average`) with per-person rejection memory, live confidence threshold slider, and **Unnamed Face Clusters** sorted by **Best Guess %** or **Cluster Size**.
 - **Dual-Format, Timestamp-Preserving Metadata Export:** Reads and writes **both** Picasa/MWG Face Regions (`XMP-mwg-rs:RegionInfo`) and Windows People / WLPG Regions (`XMP-MP:RegionInfo`) plus flat keywords (`XMP-dc:Subject`, `IPTC:Keywords`) in batches of ~150 files via ExifTool while strictly preserving non-person keywords and original file modification timestamps. Supports global, per-folder, per-person, and selected-photo saves.
@@ -69,6 +69,10 @@ Photo - AI Face Tager/
 ## Setup & Running
 
 ### Windows
+**Easy Option (Pre-compiled EXE):**
+- Download the compiled **`AI Face Tagger.exe`** from the [GitHub Releases](https://github.com/MrKuenning/AI-Face-Tagger/releases/) page and run it directly (no Python setup required).
+
+**From Source:**
 1. Double-click **`Install (Windows).bat`** (creates `.venv`, installs dependencies, lets you choose CUDA 13 / CUDA 12 / DirectML / CPU, and offers to install ExifTool via `winget`).
 2. Double-click **`Run (Windows).bat`** to launch the app.
 3. *(Optional)* Double-click **`releases\build_exe.bat`** to package a standalone Windows executable in `releases\AI Face Tagger.exe`.
