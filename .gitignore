@@ -28,6 +28,9 @@ crash.log
 # Local test photos / sample media
 Test Media/
 test_media/
+Example Media/
+example_media/
+Eample Media/
 
 # OS & IDE files
 .DS_Store

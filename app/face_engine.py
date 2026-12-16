@@ -79,6 +79,51 @@ def load_image_bgr_with_exif(photo_path: str | Path) -> Tuple[np.ndarray, int, i
     return bgr, w, h
 
 
+def load_image_for_detection(
+    photo_path: str | Path,
+    max_dim: int = 1600,
+) -> Tuple[np.ndarray, int, int, float, float]:
+    """
+    Fast EXIF-aware image loader for face detection.
+    Uses libjpeg DCT draft() decoding on large JPEGs and downscales huge images
+    to <= max_dim on the long edge (InsightFace buffalo_l resizes to 640x640
+    internally), while returning the exact original (orig_w, orig_h) and
+    (scale_x, scale_y) factors so stored face bounding boxes stay pixel-accurate.
+
+    Returns (bgr_small, orig_w, orig_h, scale_x, scale_y).
+    """
+    with Image.open(photo_path) as img:
+        raw_w, raw_h = img.size
+        try:
+            exif = img.getexif()
+            orient = int(exif.get(274, 1)) if exif else 1
+        except Exception:
+            orient = 1
+        if orient in (5, 6, 7, 8):
+            orig_w, orig_h = raw_h, raw_w
+        else:
+            orig_w, orig_h = raw_w, raw_h
+
+        if max(raw_w, raw_h) > max_dim:
+            try:
+                img.draft("RGB", (max_dim, max_dim))
+            except Exception:
+                pass
+
+        img = ImageOps.exif_transpose(img)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        if max(img.size) > max_dim:
+            img.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+        rgb = np.asarray(img, dtype=np.uint8)
+
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    dec_h, dec_w = bgr.shape[:2]
+    scale_x = float(orig_w) / float(max(1, dec_w))
+    scale_y = float(orig_h) / float(max(1, dec_h))
+    return bgr, orig_w, orig_h, scale_x, scale_y
+
+
 def make_face_thumbnail_key(photo_path: str, face_index: int) -> str:
     """Return a stable thumbs.db key for a face crop."""
     path_hash = hashlib.sha1(photo_path.encode("utf-8", errors="ignore")).hexdigest()[:16]

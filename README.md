@@ -1,19 +1,20 @@
-# AI Face Tagger v1.1 (Picasa Like Face Tagging)
+# AI Face Tagger v1.2 (Picasa Like Face Tagging)
 
 A PyQt6 desktop application replicating Picasa's face detection, clustering, adaptive people-suggestion. It uses universal standard face tag metadata preserves the file timestamps.
 
 ## Highlights
 - **GPU & CPU Acceleration (`InsightFace buffalo_l`):** Can be GPU accelerated (**NVIDIA CUDA 13** for RTX 50-series / Blackwell, **NVIDIA CUDA 12**, and **Windows DirectML**) with an isolated GPU safety probe and automatic fallback, while still running decently on **CPU-only** systems.
 - **SQLite `faces.db` + `thumbs.db`:** Stores 512-D embeddings in `.cache/faces.db` and cropped face thumbnails in `.cache/thumbs.db` (zero loose `.jpg` clutter). Learned face embeddings persist even if you remove a folder.
-- **Adaptive Suggestions & Clustering (Zero Retraining):** Vectorized NumPy hybrid cosine similarity (`65% max + 35% top-3 average`) with per-person rejection memory, live confidence threshold slider, and **Unnamed Face Clusters** sorted by **Best Guess %** or **Cluster Size**.
-- **Dual-Format, Timestamp-Preserving Metadata Export:** Reads and writes **both** Picasa/MWG Face Regions (`XMP-mwg-rs:RegionInfo`) and Windows People / WLPG Regions (`XMP-MP:RegionInfo`) plus flat keywords (`XMP-dc:Subject`, `IPTC:Keywords`) in batches of ~150 files via ExifTool while strictly preserving non-person keywords and original file modification timestamps. Supports global, per-folder, per-person, and selected-photo saves.
+- **Fast Large-Library Scanning (100k+ Photos):** Streams metadata & face detection in 200-photo resumable chunks with 4-thread parallel JPEG `draft()` prefetching, batched `thumbs.db` writes, and live throughput (`photos/sec`).
+- **Adaptive Suggestions & Clustering (Zero Retraining):** Vectorized NumPy hybrid cosine similarity (`65% max + 35% top-3 average`) with per-person rejection memory, configurable thresholds in **Settings...**, and **Unnamed Face Clusters** sorted by **Best Guess %** or **Cluster Size** (with direct guessing/tagging inside **Inspect All**).
+- **Dual-Format, Timestamp-Preserving Metadata Export:** Reads and writes **both** Picasa/MWG Face Regions (`XMP-mwg-rs:RegionInfo`) and Windows People / WLPG Regions (`XMP-MP:RegionInfo`) plus optional flat keywords (`XMP-dc:Subject`, `IPTC:Keywords`) in batches via ExifTool while strictly preserving non-person keywords and original file modification timestamps. Supports global, per-folder, per-person, and selected-photo saves, plus a one-click **Remove Person Names from Existing Photo Keywords** cleanup tool in **Settings...**.
 
 ---
 
 ## Features & Workflow
 
 ### 1. Adaptive People Manager & Match Suggestions
-Browse your library by person in the Picasa-style sidebar (sortable by suggestions, tagged count, first name, or last name). Selecting a person shows their **Confirmed Faces** alongside **Suggested Matches** scored in real time against their learned face embeddings. Adjust the live **Confidence Threshold** slider, confirm or reject suggestions individually or in bulk, and adjust thumbnail sizes (`72px`–`260px`) across all views.
+Browse your library by person in the Picasa-style sidebar (sortable by suggestions, tagged count, first name, or last name). Selecting a person shows their **Confirmed Faces** alongside **Suggested Matches** scored in real time against their learned face embeddings. Tune thresholds and export formats in **Settings...**, confirm or reject suggestions individually or in bulk, and adjust thumbnail sizes (`72px`–`260px`) across all views.
 
 <p align="center">
   <img src="https://github.com/user-attachments/assets/31c6cd27-03c6-4429-b518-0d3b28a054c4" alt="People Manager showing confirmed faces and suggested matches" width="860" />
@@ -21,8 +22,9 @@ Browse your library by person in the Picasa-style sidebar (sortable by suggestio
   <em>Person view displaying confirmed tags alongside AI-suggested photo matches with confidence scores.</em>
 </p>
 
-### 2. Interactive Full-Photo Tagger
+### 2. Interactive Full-Photo Tagger (Docked or Pop-Out)
 Open any image from **All Photos** (with its hierarchical **Folder Tree** and **Missing Matches Only** filter) or double-click any face thumbnail to tag everyone in the photo at once:
+- **Docked or Popped Out:** Opens seamlessly inside the main window (`← Back` / `Esc` returns to your grid; sidebar stays clickable), or click **`Pop Out ↗`** to detach into a reusable **non-modal** window that updates live whenever you click a new photo in the main window.
 - **Color-coded face boxes:** **Green** = Tagged (glow = selected), **Blue** = Editing Untagged, **Amber** = Suggested, **Gray** = Untagged.
 - **Fast ranked picker:** Shows the top likely contenders with match percentages and avatars, plus click-to-clear instant search across all people.
 - **Zoom, pan & manual boxes:** Scroll wheel to zoom (`100%`–`800%`), drag to pan, toggle **`Face Boxes: ON/OFF`**, or draw a **`+ Add Box`** around any undetected face.
@@ -58,7 +60,7 @@ Photo - AI Face Tager/
 ├── releases/
 │   └── build_exe.bat            # PyInstaller Windows EXE builder (outputs into releases/)
 ├── Install (Windows).bat        # Windows installer (.venv + GPU/CPU backend + ExifTool)
-├── Run (Windows).bat            # Windows launcher
+├── Run (Windows).bat            # Windowless Windows launcher (pass --console for debug terminal)
 ├── Install (Linux & macOS).sh   # Linux & macOS installer
 ├── Run (Linux & macOS).sh       # Linux & macOS launcher
 ├── requirements.txt

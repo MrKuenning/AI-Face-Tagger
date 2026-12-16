@@ -43,7 +43,9 @@ from PyQt6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
+    QFormLayout,
     QFrame,
+    QGroupBox,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -57,6 +59,7 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSlider,
+    QSpinBox,
     QSplitter,
     QStackedWidget,
     QStyledItemDelegate,
@@ -836,25 +839,9 @@ class PeopleSidebarWidget(QWidget):
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(6)
 
-        title = QLabel("Library & People")
-        title.setStyleSheet("font-size: 16px; font-weight: 700; color: #FFFFFF; border: none; padding: 2px 4px;")
+        title = QLabel("Library")
+        title.setStyleSheet("font-size: 15px; font-weight: 700; color: #FFFFFF; border: none; padding: 2px 4px;")
         layout.addWidget(title)
-
-        self.search_input = QLineEdit()
-        self.search_input.setPlaceholderText("Search people...")
-        self.search_input.setClearButtonEnabled(True)
-        self.search_input.textChanged.connect(self.search_changed.emit)
-        layout.addWidget(self.search_input)
-
-        self.sort_combo = QComboBox()
-        self.sort_combo.addItem("Sort: Pending Suggestions", "suggested_desc")
-        self.sort_combo.addItem("Sort: # Tagged (Most First)", "confirmed_desc")
-        self.sort_combo.addItem("Sort: First Name (A–Z)", "first_name")
-        self.sort_combo.addItem("Sort: Last Name (A–Z)", "last_name")
-        self.sort_combo.currentIndexChanged.connect(
-            lambda: self.sort_changed.emit(self.current_sort_mode())
-        )
-        layout.addWidget(self.sort_combo)
 
         # Navigation buttons for Photos and unnamed/unassigned/ignored faces
         self.btn_photos = QPushButton("All Photos (0)")
@@ -879,8 +866,28 @@ class PeopleSidebarWidget(QWidget):
 
         sep = QFrame()
         sep.setFrameShape(QFrame.Shape.HLine)
-        sep.setStyleSheet("background-color: #2A2F3D; max-height: 1px; border: none; margin: 4px 0;")
+        sep.setStyleSheet("background-color: #2A2F3D; max-height: 1px; border: none; margin: 6px 0 4px 0;")
         layout.addWidget(sep)
+
+        people_title = QLabel("People")
+        people_title.setStyleSheet("font-size: 15px; font-weight: 700; color: #FFFFFF; border: none; padding: 2px 4px;")
+        layout.addWidget(people_title)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Search people...")
+        self.search_input.setClearButtonEnabled(True)
+        self.search_input.textChanged.connect(self.search_changed.emit)
+        layout.addWidget(self.search_input)
+
+        self.sort_combo = QComboBox()
+        self.sort_combo.addItem("Sort: Pending Suggestions", "suggested_desc")
+        self.sort_combo.addItem("Sort: # Tagged (Most First)", "confirmed_desc")
+        self.sort_combo.addItem("Sort: First Name (A–Z)", "first_name")
+        self.sort_combo.addItem("Sort: Last Name (A–Z)", "last_name")
+        self.sort_combo.currentIndexChanged.connect(
+            lambda: self.sort_changed.emit(self.current_sort_mode())
+        )
+        layout.addWidget(self.sort_combo)
 
         self.people_list = QListWidget()
         self.people_list.setStyleSheet("background-color: #1B1E26; border: none;")
@@ -915,11 +922,17 @@ class PeopleSidebarWidget(QWidget):
         if nav_name is not None:
             self.people_list.clearSelection()
 
-    def update_counts(self, unassigned_count: int, ignored_count: int, photos_count: int = 0) -> None:
-        self.btn_photos.setText(f"All Photos ({photos_count})")
-        self.btn_clusters.setText(f"Unnamed Clusters ({unassigned_count})")
-        self.btn_unassigned.setText(f"All Unassigned Faces ({unassigned_count})")
-        self.btn_ignored.setText(f"Ignored Faces ({ignored_count})")
+    def update_counts(
+        self,
+        clusters_count: int,
+        unassigned_count: int,
+        ignored_count: int,
+        photos_count: int = 0,
+    ) -> None:
+        self.btn_photos.setText(f"All Photos ({photos_count:,})")
+        self.btn_clusters.setText(f"Unnamed Clusters ({clusters_count:,})")
+        self.btn_unassigned.setText(f"All Unassigned Faces ({unassigned_count:,})")
+        self.btn_ignored.setText(f"Ignored Faces ({ignored_count:,})")
 
     def set_people(self, people: Sequence[PersonSummary], selected_person_id: Optional[int] = None) -> None:
         self.people_list.blockSignals(True)
@@ -1383,13 +1396,14 @@ class ClusterRowCard(QFrame):
 class UnnamedClustersWidget(QWidget):
     """Displays auto-clustered groups of similar unassigned faces with one-shot naming."""
 
-    recluster_requested = pyqtSignal(float)        # distance_threshold
-    tag_cluster_requested = pyqtSignal(list, str)  # face_ids, person_name
-    ignore_cluster_requested = pyqtSignal(list)    # face_ids
-    preview_face_requested = pyqtSignal(object)    # FaceRecord
-    assign_single_requested = pyqtSignal(list)     # [face_id]
-    thumb_size_changed = pyqtSignal(int)           # thumb_size px
-    sort_mode_changed = pyqtSignal(str)            # 'guess_desc' or 'size_desc'
+    recluster_requested = pyqtSignal(float)               # distance_threshold
+    tag_cluster_requested = pyqtSignal(list, str)         # face_ids, person_name
+    ignore_cluster_requested = pyqtSignal(list)           # face_ids
+    preview_face_requested = pyqtSignal(object)           # FaceRecord
+    preview_cluster_face_requested = pyqtSignal(object, list)  # FaceRecord, List[FaceRecord]
+    assign_single_requested = pyqtSignal(list)            # [face_id]
+    thumb_size_changed = pyqtSignal(int)                  # thumb_size px
+    sort_mode_changed = pyqtSignal(str)                   # 'guess_desc' or 'size_desc'
 
     PAGE_SIZE = 60
 
@@ -1398,6 +1412,8 @@ class UnnamedClustersWidget(QWidget):
         self._cache = thumb_cache
         self._all_clusters: List[Tuple[int, List[FaceRecord]]] = []
         self._people_names: List[str] = []
+        self._inspected_faces: List[FaceRecord] = []
+        self._insp_best_guess_name: Optional[str] = None
         self._shown_count = 0
         self._thumb_size = 110
 
@@ -1469,12 +1485,11 @@ class UnnamedClustersWidget(QWidget):
         insp_bar.addWidget(btn_back)
 
         self.insp_label = QLabel("")
-        self.insp_label.setStyleSheet("font-weight: 600;")
+        self.insp_label.setStyleSheet("font-weight: 600; font-size: 14px; color: #FFFFFF;")
         insp_bar.addWidget(self.insp_label)
         insp_bar.addStretch(1)
 
-        btn_assign_sel = QPushButton("Assign Selected to Person...")
-        btn_assign_sel.setProperty("accent", "primary")
+        btn_assign_sel = QPushButton("Assign Selected...")
         btn_assign_sel.clicked.connect(self._assign_inspected_selected)
         insp_bar.addWidget(btn_assign_sel)
 
@@ -1483,8 +1498,41 @@ class UnnamedClustersWidget(QWidget):
         insp_bar.addWidget(btn_ignore_sel)
         insp_layout.addLayout(insp_bar)
 
+        # Row 2: Direct cluster naming & best-guess confirmation bar (no need to go back!)
+        insp_tag_bar = QHBoxLayout()
+        insp_tag_bar.setSpacing(8)
+
+        self.insp_name_combo = QComboBox()
+        self.insp_name_combo.setEditable(True)
+        self.insp_name_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.insp_name_combo.setMinimumWidth(240)
+        self.insp_name_combo.lineEdit().setPlaceholderText("Who is this? Type a name...")
+        self.insp_name_combo.lineEdit().returnPressed.connect(self._tag_inspected_cluster)
+        insp_tag_bar.addWidget(self.insp_name_combo)
+
+        self.insp_btn_guess = QPushButton("")
+        self.insp_btn_guess.setVisible(False)
+        self.insp_btn_guess.clicked.connect(self._fill_inspected_guess)
+        insp_tag_bar.addWidget(self.insp_btn_guess)
+
+        self.insp_btn_tag_all = QPushButton("✓ Tag Entire Cluster")
+        self.insp_btn_tag_all.setProperty("accent", "primary")
+        self.insp_btn_tag_all.clicked.connect(self._tag_inspected_cluster)
+        insp_tag_bar.addWidget(self.insp_btn_tag_all)
+
+        self.insp_btn_ignore_all = QPushButton("Ignore Entire Cluster")
+        self.insp_btn_ignore_all.clicked.connect(self._ignore_inspected_cluster)
+        insp_tag_bar.addWidget(self.insp_btn_ignore_all)
+
+        insp_tag_bar.addStretch(1)
+        insp_layout.addLayout(insp_tag_bar)
+
         self.inspect_grid = FaceGridView(thumb_cache)
-        self.inspect_grid.face_preview_requested.connect(self.preview_face_requested.emit)
+        self.inspect_grid.face_preview_requested.connect(
+            lambda face: self.preview_cluster_face_requested.emit(
+                face, list(self._inspected_faces)
+            )
+        )
         insp_layout.addWidget(self.inspect_grid, 1)
         self.stack.addWidget(inspect_page)
 
@@ -1599,7 +1647,11 @@ class UnnamedClustersWidget(QWidget):
             card.tag_cluster.connect(self.tag_cluster_requested.emit)
             card.inspect_cluster.connect(self._open_inspect)
             card.ignore_cluster.connect(self.ignore_cluster_requested.emit)
-            card.preview_face.connect(self.preview_face_requested.emit)
+            card.preview_face.connect(
+                lambda face, flist=faces: self.preview_cluster_face_requested.emit(
+                    face, list(flist)
+                )
+            )
             card.assign_single_face.connect(self.assign_single_requested.emit)
             card.ignore_single_face.connect(self.ignore_cluster_requested.emit)
             self.cards_layout.insertWidget(self.cards_layout.count() - 1, card)
@@ -1613,9 +1665,63 @@ class UnnamedClustersWidget(QWidget):
             self.cards_layout.insertWidget(self.cards_layout.count() - 1, btn_more)
 
     def _open_inspect(self, faces: List[FaceRecord]) -> None:
+        self._inspected_faces = list(faces)
         self.insp_label.setText(f"Inspecting cluster ({len(faces)} faces)")
+
+        # Populate name combo + completer
+        self.insp_name_combo.blockSignals(True)
+        self.insp_name_combo.clear()
+        self.insp_name_combo.addItems(self._people_names)
+        self.insp_name_combo.setCurrentIndex(-1)
+        self.insp_name_combo.blockSignals(False)
+        completer = QCompleter(self._people_names, self.insp_name_combo)
+        completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        completer.setFilterMode(Qt.MatchFlag.MatchContains)
+        self.insp_name_combo.setCompleter(completer)
+
+        # Compute best guess for this cluster
+        best_guess: Optional[Tuple[str, float]] = None
+        for f in faces:
+            if f.suggested_person_name:
+                if best_guess is None or f.suggestion_score > best_guess[1]:
+                    best_guess = (f.suggested_person_name, f.suggestion_score)
+
+        if best_guess is not None:
+            g_name, g_score = best_guess
+            pct = int(round(g_score * 100))
+            self._insp_best_guess_name = g_name
+            self.insp_name_combo.lineEdit().setPlaceholderText(
+                f"Best guess: {g_name} ({pct}%)"
+            )
+            self.insp_btn_guess.setText(f"Guess: {g_name} ({pct}%)")
+            self.insp_btn_guess.setToolTip(f"Click to fill '{g_name}' into the name box")
+            badge_border = "#2EB86B" if pct >= 70 else ("#D97706" if pct >= 55 else "#475569")
+            self.insp_btn_guess.setStyleSheet(
+                f"background-color: #232836; border: 1px solid {badge_border}; "
+                "border-radius: 12px; padding: 4px 10px; color: #E2E8F0; font-size: 12px;"
+            )
+            self.insp_btn_guess.setVisible(True)
+        else:
+            self._insp_best_guess_name = None
+            self.insp_name_combo.lineEdit().setPlaceholderText("Who is this? Type a name...")
+            self.insp_btn_guess.setVisible(False)
+
         self.inspect_grid.set_faces(faces)
         self.stack.setCurrentIndex(1)
+
+    def _fill_inspected_guess(self) -> None:
+        if self._insp_best_guess_name:
+            self.insp_name_combo.setEditText(self._insp_best_guess_name)
+            self.insp_name_combo.setFocus()
+
+    def _tag_inspected_cluster(self) -> None:
+        name = self.insp_name_combo.currentText().strip()
+        if name and self._inspected_faces:
+            self.tag_cluster_requested.emit([f.id for f in self._inspected_faces], name)
+
+    def _ignore_inspected_cluster(self) -> None:
+        if self._inspected_faces:
+            self.ignore_cluster_requested.emit([f.id for f in self._inspected_faces])
 
 
 # ----------------------------------------------------------------------
@@ -2724,47 +2830,47 @@ class CandidateRowDelegate(QStyledItemDelegate):
         painter.restore()
 
 
-class PhotoPreviewDialog(QDialog):
+class PhotoTaggerWidget(QWidget):
     """
-    Interactive full photo viewer with click-to-select face boxes, manual box
-    drawing, and a large right-side ranked person picker for fast one-click tagging.
+    Reusable interactive full-photo tagger widget with click-to-select face boxes,
+    manual box drawing, zoom/pan, and a large right-side ranked person picker.
+    Can live docked inside the main workspace OR popped out into a non-modal window.
     """
 
     assign_face_requested = pyqtSignal(int, str)  # face_id, person_name
     unassign_face_requested = pyqtSignal(int)     # face_id
     ignore_face_requested = pyqtSignal(int)       # face_id
     delete_face_requested = pyqtSignal(int)       # face_id
+    close_requested = pyqtSignal()                # Back / Close / Esc
+    popout_toggled = pyqtSignal()                 # Pop Out ↗ / ↙ Dock
+    title_changed = pyqtSignal(str)               # updated window title
 
     def __init__(
         self,
-        photo_list: Sequence[Tuple[int, str]],
-        start_index: int,
         get_faces_cb: Callable[[int], List[FaceRecord]],
         get_people_names_cb: Callable[[], List[str]],
-        active_face_id: Optional[int] = None,
         add_manual_face_cb: Optional[Callable[[int, Tuple[float, float, float, float]], Optional[int]]] = None,
         get_ranked_candidates_cb: Optional[
             Callable[[int], Tuple[List[Tuple[str, Optional[str], float]], List[Tuple[str, Optional[str]]]]]
         ] = None,
         thumb_cache: Optional[ThumbnailCache] = None,
+        auto_advance_face: bool = True,
+        show_boxes_default: bool = True,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowFlags(
-            self.windowFlags()
-            | Qt.WindowType.WindowMaximizeButtonHint
-            | Qt.WindowType.WindowMinimizeButtonHint
-        )
-        self.resize(1280, 840)
-        self._photo_list = list(photo_list)
-        self._current_idx = max(0, min(len(self._photo_list) - 1, start_index))
+        self._photo_list: List[Tuple[int, str]] = []
+        self._current_idx: int = 0
         self._get_faces = get_faces_cb
         self._get_people_names = get_people_names_cb
         self._add_manual_face = add_manual_face_cb
         self._get_ranked_candidates = get_ranked_candidates_cb
         self._thumb_cache = thumb_cache
+        self._auto_advance_face = bool(auto_advance_face)
+        self._show_boxes_default = bool(show_boxes_default)
+        self._is_docked: bool = True
         self._faces: List[FaceRecord] = []
-        self._active_face_id: Optional[int] = active_face_id
+        self._active_face_id: Optional[int] = None
         self._top_matches: List[Tuple[str, Optional[str], float]] = []
         self._all_people_items: List[Tuple[str, Optional[str]]] = []
 
@@ -2772,9 +2878,18 @@ class PhotoPreviewDialog(QDialog):
         layout.setContentsMargins(12, 10, 12, 10)
         layout.setSpacing(8)
 
-        # Zone 1 — Top Bar: File Path + Grouped Box Tools (+ Add / Delete / Toggle) + Window Tools
+        # Zone 1 — Top Bar: Back + File Path + Grouped Box Tools + Pop Out / Dock + Folder
         top = QHBoxLayout()
         top.setSpacing(8)
+
+        self.btn_back = QPushButton("← Back")
+        self.btn_back.setToolTip("Return to previous view (Esc)")
+        self.btn_back.setStyleSheet(
+            "QPushButton { font-weight: 700; padding: 6px 12px; }"
+        )
+        self.btn_back.clicked.connect(self.close_requested.emit)
+        top.addWidget(self.btn_back)
+
         self.path_lbl = QLabel("")
         self.path_lbl.setStyleSheet("color: #A6AEBF; font-size: 12px;")
         top.addWidget(self.path_lbl, 1)
@@ -2793,9 +2908,11 @@ class PhotoPreviewDialog(QDialog):
         self.btn_delete_box.clicked.connect(self._on_delete_box)
         top.addWidget(self.btn_delete_box)
 
-        self.btn_toggle_boxes = QPushButton("Face Boxes: ON")
+        self.btn_toggle_boxes = QPushButton(
+            "Face Boxes: ON" if self._show_boxes_default else "Face Boxes: OFF"
+        )
         self.btn_toggle_boxes.setCheckable(True)
-        self.btn_toggle_boxes.setChecked(True)
+        self.btn_toggle_boxes.setChecked(self._show_boxes_default)
         self.btn_toggle_boxes.setToolTip("Toggle face bounding boxes and name labels on/off")
         self.btn_toggle_boxes.setStyleSheet(
             """
@@ -2817,7 +2934,15 @@ class PhotoPreviewDialog(QDialog):
         sep_v.setStyleSheet("color: #353B4B;")
         top.addWidget(sep_v)
 
+        self.btn_popout = QPushButton("Pop Out ↗")
+        self.btn_popout.setToolTip(
+            "Detach into a separate non-modal window (clicking photos in the main window updates it live)"
+        )
+        self.btn_popout.clicked.connect(self.popout_toggled.emit)
+        top.addWidget(self.btn_popout)
+
         self.btn_maximize = QPushButton("Maximize")
+        self.btn_maximize.setVisible(False)
         self.btn_maximize.clicked.connect(self._toggle_maximize)
         top.addWidget(self.btn_maximize)
 
@@ -2855,6 +2980,7 @@ class PhotoPreviewDialog(QDialog):
         left_layout.setSpacing(6)
 
         self.canvas = PhotoCanvasWidget(QPixmap(), 1, 1, [], None)
+        self.canvas.set_show_boxes(self._show_boxes_default)
         self.canvas.face_clicked.connect(self._on_canvas_face_clicked)
         self.canvas.box_drawn.connect(self._on_manual_box_drawn)
         self.canvas.zoom_changed.connect(self._on_zoom_changed)
@@ -2884,10 +3010,10 @@ class PhotoPreviewDialog(QDialog):
 
         zoom_bar.addStretch(1)
 
-        btn_close = QPushButton("Close Viewer")
-        btn_close.setMinimumHeight(34)
-        btn_close.clicked.connect(self.accept)
-        zoom_bar.addWidget(btn_close)
+        self.btn_close = QPushButton("← Back to Grid")
+        self.btn_close.setMinimumHeight(34)
+        self.btn_close.clicked.connect(self.close_requested.emit)
+        zoom_bar.addWidget(self.btn_close)
         left_layout.addLayout(zoom_bar)
         splitter.addWidget(left_col)
 
@@ -3022,14 +3148,79 @@ class PhotoPreviewDialog(QDialog):
         splitter.setSizes([930, 340])
         layout.addWidget(splitter, 1)
 
+    def set_docked_mode(self, is_docked: bool) -> None:
+        self._is_docked = bool(is_docked)
+        self.btn_back.setVisible(self._is_docked)
+        self.btn_maximize.setVisible(not self._is_docked)
+        if self._is_docked:
+            self.btn_popout.setText("Pop Out ↗")
+            self.btn_popout.setToolTip(
+                "Detach into a separate non-modal window (clicking photos in the main window updates it live)"
+            )
+            self.btn_close.setText("← Back to Grid")
+        else:
+            self.btn_popout.setText("↙ Dock")
+            self.btn_popout.setToolTip("Dock the Photo Tagger back inside the main window")
+            self.btn_close.setText("Close Window")
+            win = self.window()
+            if win is not None:
+                self.btn_maximize.setText("Restore" if win.isMaximized() else "Maximize")
+
+    def load_photos(
+        self,
+        photo_list: Sequence[Tuple[int, str]],
+        start_index: int = 0,
+        active_face_id: Optional[int] = None,
+        auto_advance_face: Optional[bool] = None,
+        show_boxes_default: Optional[bool] = None,
+    ) -> None:
+        if not photo_list:
+            return
+        if auto_advance_face is not None:
+            self._auto_advance_face = bool(auto_advance_face)
+        if show_boxes_default is not None:
+            self._show_boxes_default = bool(show_boxes_default)
+            self.btn_toggle_boxes.blockSignals(True)
+            self.btn_toggle_boxes.setChecked(self._show_boxes_default)
+            self.btn_toggle_boxes.setText(
+                "Face Boxes: ON" if self._show_boxes_default else "Face Boxes: OFF"
+            )
+            self.btn_toggle_boxes.blockSignals(False)
+            self.canvas.set_show_boxes(self._show_boxes_default)
+        if self.btn_add_box.isChecked():
+            self.btn_add_box.setChecked(False)
+        self._photo_list = list(photo_list)
+        self._current_idx = max(0, min(len(self._photo_list) - 1, start_index))
+        self._active_face_id = active_face_id
         self._load_current_photo(preferred_face_id=active_face_id)
 
-    def _current_photo(self) -> Tuple[int, str]:
+    def clear_photo(self) -> None:
+        """Release full-resolution pixmap from memory when returning to a grid."""
+        self._photo_list = []
+        self._faces = []
+        self._active_face_id = None
+        self.canvas.set_photo(QPixmap(), 1, 1, [], None)
+        self.selected_face_thumb.clear()
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            if self.btn_add_box.isChecked():
+                self.btn_add_box.setChecked(False)
+            else:
+                self.close_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+    def _current_photo(self) -> Optional[Tuple[int, str]]:
+        if not self._photo_list or not (0 <= self._current_idx < len(self._photo_list)):
+            return None
         return self._photo_list[self._current_idx]
 
     def _open_folder(self) -> None:
-        _, path = self._current_photo()
-        reveal_in_file_manager(path)
+        cur = self._current_photo()
+        if cur is not None:
+            reveal_in_file_manager(cur[1])
 
     def _on_toggle_boxes(self, checked: bool) -> None:
         self.canvas.set_show_boxes(checked)
@@ -3055,9 +3246,10 @@ class PhotoPreviewDialog(QDialog):
         self.btn_add_box.setChecked(False)
         self.btn_add_box.blockSignals(False)
         self._on_add_box_toggled(False)
-        if self._add_manual_face is None:
+        cur = self._current_photo()
+        if self._add_manual_face is None or cur is None:
             return
-        photo_id, _ = self._current_photo()
+        photo_id, _ = cur
         new_fid = self._add_manual_face(photo_id, (x1, y1, x2, y2))
         if new_fid is not None:
             self._faces = self._get_faces(photo_id)
@@ -3067,11 +3259,14 @@ class PhotoPreviewDialog(QDialog):
             self.name_input.setFocus()
 
     def _toggle_maximize(self) -> None:
-        if self.isMaximized():
-            self.showNormal()
+        win = self.window()
+        if win is None or self._is_docked:
+            return
+        if win.isMaximized():
+            win.showNormal()
             self.btn_maximize.setText("Maximize")
         else:
-            self.showMaximized()
+            win.showMaximized()
             self.btn_maximize.setText("Restore")
 
     def _step_photo(self, delta: int) -> None:
@@ -3081,10 +3276,14 @@ class PhotoPreviewDialog(QDialog):
             self._load_current_photo(preferred_face_id=None)
 
     def _load_current_photo(self, preferred_face_id: Optional[int]) -> None:
-        photo_id, photo_path = self._current_photo()
-        self.setWindowTitle(
+        cur = self._current_photo()
+        if cur is None:
+            return
+        photo_id, photo_path = cur
+        title_str = (
             f"Photo Tagger ({self._current_idx + 1}/{len(self._photo_list)}) — {Path(photo_path).name}"
         )
+        self.title_changed.emit(title_str)
         self.btn_prev.setVisible(len(self._photo_list) > 1)
         self.btn_next.setVisible(len(self._photo_list) > 1)
         self.btn_prev.setEnabled(self._current_idx > 0)
@@ -3268,7 +3467,7 @@ class PhotoPreviewDialog(QDialog):
         name = str(data.get("name", "")).strip()
         if name and self._active_face_id is not None:
             self.assign_face_requested.emit(int(self._active_face_id), name)
-            self._reload_faces_after_edit(advance_to_next_unassigned=True)
+            self._reload_faces_after_edit(advance_to_next_unassigned=self._auto_advance_face)
 
     def _on_canvas_face_clicked(self, face_id: int) -> None:
         self._active_face_id = face_id
@@ -3288,7 +3487,10 @@ class PhotoPreviewDialog(QDialog):
             self._refresh_active_face_panel()
 
     def _reload_faces_after_edit(self, advance_to_next_unassigned: bool = True) -> None:
-        photo_id, _ = self._current_photo()
+        cur = self._current_photo()
+        if cur is None:
+            return
+        photo_id, _ = cur
         self._faces = self._get_faces(photo_id)
         if advance_to_next_unassigned:
             next_unassigned = next(
@@ -3305,7 +3507,7 @@ class PhotoPreviewDialog(QDialog):
         name = self.name_input.text().strip()
         if fid is not None and name:
             self.assign_face_requested.emit(int(fid), name)
-            self._reload_faces_after_edit(advance_to_next_unassigned=True)
+            self._reload_faces_after_edit(advance_to_next_unassigned=self._auto_advance_face)
 
     def _on_unassign(self) -> None:
         fid = self.face_selector.currentData()
@@ -3339,6 +3541,34 @@ class PhotoPreviewDialog(QDialog):
                 return QPixmap.fromImage(qimg.copy()), w, h
         except Exception:
             return QPixmap(), 1, 1
+
+
+class FloatingPhotoTaggerWindow(QDialog):
+    """Non-modal floating host window for PhotoTaggerWidget when popped out."""
+
+    window_closed = pyqtSignal()
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setModal(False)
+        self.setWindowFlags(
+            Qt.WindowType.Window
+            | Qt.WindowType.WindowMinimizeButtonHint
+            | Qt.WindowType.WindowMaximizeButtonHint
+            | Qt.WindowType.WindowCloseButtonHint
+        )
+        self.setWindowTitle("Photo Tagger")
+        self.resize(1280, 840)
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(0)
+
+    def set_tagger_widget(self, widget: PhotoTaggerWidget) -> None:
+        self._layout.addWidget(widget)
+
+    def closeEvent(self, event) -> None:
+        self.window_closed.emit()
+        super().closeEvent(event)
 
 
 # ----------------------------------------------------------------------
@@ -3577,3 +3807,271 @@ class FoldersDialog(QDialog):
 
     def get_folders(self) -> List[str]:
         return [self.list_widget.item(i).text() for i in range(self.list_widget.count())]
+
+
+class SettingsDialog(QDialog):
+    """Application settings dialog for metadata export, AI thresholds, and workflow options."""
+
+    def __init__(
+        self,
+        current_settings: Dict[str, object],
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Settings — AI Face Tagger")
+        self.setMinimumWidth(560)
+        self.cleanup_keywords_requested: bool = False
+
+        group_style = """
+            QGroupBox {
+                font-weight: 700;
+                color: #DCE3F2;
+                border: 1px solid #2B303D;
+                border-radius: 8px;
+                margin-top: 10px;
+                padding: 12px 12px 10px 12px;
+                background-color: #1A1D26;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 12px;
+                padding: 0 6px;
+                color: #7FB0FF;
+            }
+        """
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(12)
+
+        # --- 1. Metadata Export ---
+        meta_group = QGroupBox("Metadata Export")
+        meta_group.setStyleSheet(group_style)
+        meta_layout = QVBoxLayout(meta_group)
+        meta_layout.setSpacing(8)
+
+        self.chk_write_keywords = QCheckBox(
+            "Also save person names as keyword tags (XMP-dc:Subject & IPTC:Keywords)"
+        )
+        self.chk_write_keywords.setToolTip(
+            "When checked, confirmed people are also written as searchable flat keywords "
+            "(preserving existing non-person keywords). When unchecked, existing keywords are left untouched."
+        )
+        self.chk_write_keywords.setChecked(bool(current_settings.get("write_keywords", True)))
+        meta_layout.addWidget(self.chk_write_keywords)
+
+        cleanup_row = QHBoxLayout()
+        cleanup_row.setContentsMargins(20, 0, 0, 4)
+        self.btn_cleanup_keywords = QPushButton("Remove Person Names from Existing Photo Keywords...")
+        self.btn_cleanup_keywords.setToolTip(
+            "Scan library photos and strip person names from XMP-dc:Subject & IPTC:Keywords.\n"
+            "Preserves all face regions, non-person keywords, and original file timestamps."
+        )
+        self.btn_cleanup_keywords.clicked.connect(self._on_cleanup_keywords)
+        cleanup_row.addWidget(self.btn_cleanup_keywords)
+        cleanup_row.addStretch(1)
+        meta_layout.addLayout(cleanup_row)
+
+        self.chk_write_mwg = QCheckBox(
+            "Write Picasa / Lightroom / MWG face regions (XMP-mwg-rs:RegionInfo)"
+        )
+        self.chk_write_mwg.setChecked(bool(current_settings.get("write_mwg_regions", True)))
+        meta_layout.addWidget(self.chk_write_mwg)
+
+        self.chk_write_mp = QCheckBox(
+            "Write Windows People / WLPG face regions (XMP-MP:RegionInfo)"
+        )
+        self.chk_write_mp.setChecked(bool(current_settings.get("write_mp_regions", True)))
+        meta_layout.addWidget(self.chk_write_mp)
+
+        meta_form = QFormLayout()
+        meta_form.setSpacing(8)
+
+        self.spin_batch_size = QSpinBox()
+        self.spin_batch_size.setRange(25, 500)
+        self.spin_batch_size.setSingleStep(25)
+        self.spin_batch_size.setValue(int(current_settings.get("exiftool_batch_size", 150)))
+        self.spin_batch_size.setSuffix(" photos / batch")
+        self.spin_batch_size.setFixedWidth(180)
+        meta_form.addRow("ExifTool batch size:", self.spin_batch_size)
+
+        et_row = QHBoxLayout()
+        et_row.setSpacing(6)
+        self.exiftool_input = QLineEdit()
+        self.exiftool_input.setPlaceholderText("Auto-detect from PATH (recommended)")
+        self.exiftool_input.setClearButtonEnabled(True)
+        self.exiftool_input.setText(str(current_settings.get("exiftool_path", "") or ""))
+        btn_browse_et = QPushButton("Browse...")
+        btn_browse_et.clicked.connect(self._browse_exiftool)
+        et_row.addWidget(self.exiftool_input, 1)
+        et_row.addWidget(btn_browse_et)
+        meta_form.addRow("Custom ExifTool path:", et_row)
+        meta_layout.addLayout(meta_form)
+        layout.addWidget(meta_group)
+
+        # --- 2. AI Recognition & Clustering ---
+        ai_group = QGroupBox("AI Recognition & Clustering")
+        ai_group.setStyleSheet(group_style)
+        ai_form = QFormLayout(ai_group)
+        ai_form.setSpacing(10)
+
+        # Suggestion confidence threshold
+        thresh_row = QHBoxLayout()
+        self.thresh_slider = QSlider(Qt.Orientation.Horizontal)
+        self.thresh_slider.setRange(35, 85)
+        thresh_val = int(round(float(current_settings.get("confidence_threshold", 0.55)) * 100))
+        self.thresh_slider.setValue(max(35, min(85, thresh_val)))
+        self.thresh_val_lbl = QLabel(f"{self.thresh_slider.value() / 100.0:.2f}")
+        self.thresh_val_lbl.setFixedWidth(44)
+        self.thresh_val_lbl.setStyleSheet("font-weight: 700; color: #7FB0FF;")
+        self.thresh_slider.valueChanged.connect(
+            lambda v: self.thresh_val_lbl.setText(f"{v / 100.0:.2f}")
+        )
+        thresh_row.addWidget(self.thresh_slider, 1)
+        thresh_row.addWidget(self.thresh_val_lbl)
+        ai_form.addRow("Suggestion threshold:", thresh_row)
+
+        # Cluster similarity distance
+        dist_row = QHBoxLayout()
+        self.dist_slider = QSlider(Qt.Orientation.Horizontal)
+        self.dist_slider.setRange(30, 65)
+        dist_val = int(round(float(current_settings.get("cluster_distance", 0.45)) * 100))
+        self.dist_slider.setValue(max(30, min(65, dist_val)))
+        self.dist_val_lbl = QLabel(f"{self.dist_slider.value() / 100.0:.2f}")
+        self.dist_val_lbl.setFixedWidth(44)
+        self.dist_val_lbl.setStyleSheet("font-weight: 700; color: #7FB0FF;")
+        self.dist_slider.valueChanged.connect(
+            lambda v: self.dist_val_lbl.setText(f"{v / 100.0:.2f}")
+        )
+        dist_row.addWidget(self.dist_slider, 1)
+        dist_row.addWidget(self.dist_val_lbl)
+        ai_form.addRow("Unnamed cluster distance:", dist_row)
+
+        # Minimum face detection confidence
+        det_row = QHBoxLayout()
+        self.det_slider = QSlider(Qt.Orientation.Horizontal)
+        self.det_slider.setRange(30, 90)
+        det_val = int(round(float(current_settings.get("min_det_score", 0.50)) * 100))
+        self.det_slider.setValue(max(30, min(90, det_val)))
+        self.det_val_lbl = QLabel(f"{self.det_slider.value() / 100.0:.2f}")
+        self.det_val_lbl.setFixedWidth(44)
+        self.det_val_lbl.setStyleSheet("font-weight: 700; color: #7FB0FF;")
+        self.det_slider.valueChanged.connect(
+            lambda v: self.det_val_lbl.setText(f"{v / 100.0:.2f}")
+        )
+        det_row.addWidget(self.det_slider, 1)
+        det_row.addWidget(self.det_val_lbl)
+        ai_form.addRow("Min face detection score:", det_row)
+
+        ai_hint = QLabel(
+            "Higher suggestion threshold = fewer false matches. Higher min detection score = fewer blurry background faces on future scans."
+        )
+        ai_hint.setWordWrap(True)
+        ai_hint.setStyleSheet("color: #8C96AE; font-size: 11px;")
+        ai_form.addRow(ai_hint)
+        layout.addWidget(ai_group)
+
+        # --- 3. Display & Photo Tagger Workflow ---
+        ui_group = QGroupBox("Display & Photo Tagger")
+        ui_group.setStyleSheet(group_style)
+        ui_layout = QVBoxLayout(ui_group)
+        ui_layout.setSpacing(8)
+
+        thumb_row = QHBoxLayout()
+        thumb_row.addWidget(QLabel("Default thumbnail size:"))
+        self.thumb_slider = QSlider(Qt.Orientation.Horizontal)
+        self.thumb_slider.setRange(72, 260)
+        thumb_val = int(current_settings.get("unnamed_thumb_size", 110))
+        self.thumb_slider.setValue(max(72, min(260, thumb_val)))
+        self.thumb_val_lbl = QLabel(f"{self.thumb_slider.value()}px")
+        self.thumb_val_lbl.setFixedWidth(48)
+        self.thumb_val_lbl.setStyleSheet("font-weight: 700; color: #7FB0FF;")
+        self.thumb_slider.valueChanged.connect(
+            lambda v: self.thumb_val_lbl.setText(f"{v}px")
+        )
+        thumb_row.addWidget(self.thumb_slider, 1)
+        thumb_row.addWidget(self.thumb_val_lbl)
+        ui_layout.addLayout(thumb_row)
+
+        self.chk_auto_advance = QCheckBox(
+            "Auto-jump to next untagged face after assigning a name in Photo Tagger"
+        )
+        self.chk_auto_advance.setChecked(bool(current_settings.get("auto_advance_face", True)))
+        ui_layout.addWidget(self.chk_auto_advance)
+
+        self.chk_show_boxes = QCheckBox(
+            "Show face boxes by default when opening Photo Tagger"
+        )
+        self.chk_show_boxes.setChecked(bool(current_settings.get("show_boxes_default", True)))
+        ui_layout.addWidget(self.chk_show_boxes)
+
+        layout.addWidget(ui_group)
+
+        # Footer: Reset to Defaults | Cancel | Save Settings
+        footer = QHBoxLayout()
+        btn_reset = QPushButton("Reset to Defaults")
+        btn_reset.clicked.connect(self._reset_defaults)
+        footer.addWidget(btn_reset)
+        footer.addStretch(1)
+
+        btn_cancel = QPushButton("Cancel")
+        btn_cancel.clicked.connect(self.reject)
+        footer.addWidget(btn_cancel)
+
+        btn_save = QPushButton("Save Settings")
+        btn_save.setProperty("accent", "primary")
+        btn_save.clicked.connect(self._on_save)
+        footer.addWidget(btn_save)
+        layout.addLayout(footer)
+
+    def _browse_exiftool(self) -> None:
+        filt = "ExifTool Executable (exiftool*.exe);;All Files (*)" if sys.platform == "win32" else "All Files (*)"
+        path, _ = QFileDialog.getOpenFileName(self, "Select ExifTool Executable", "", filt)
+        if path:
+            self.exiftool_input.setText(os.path.normpath(path))
+
+    def _reset_defaults(self) -> None:
+        self.chk_write_keywords.setChecked(True)
+        self.chk_write_mwg.setChecked(True)
+        self.chk_write_mp.setChecked(True)
+        self.spin_batch_size.setValue(150)
+        self.exiftool_input.clear()
+        self.thresh_slider.setValue(55)
+        self.dist_slider.setValue(45)
+        self.det_slider.setValue(50)
+        self.thumb_slider.setValue(110)
+        self.chk_auto_advance.setChecked(True)
+        self.chk_show_boxes.setChecked(True)
+
+    def _on_cleanup_keywords(self) -> None:
+        self.cleanup_keywords_requested = True
+        self._on_save()
+
+    def _on_save(self) -> None:
+        if (
+            not self.chk_write_mwg.isChecked()
+            and not self.chk_write_mp.isChecked()
+            and not self.chk_write_keywords.isChecked()
+        ):
+            QMessageBox.warning(
+                self,
+                "No Metadata Output Selected",
+                "Please enable at least one metadata format to write (MWG regions, Windows People regions, or keyword tags).",
+            )
+            return
+        self.accept()
+
+    def get_settings(self) -> Dict[str, object]:
+        return {
+            "write_keywords": self.chk_write_keywords.isChecked(),
+            "write_mwg_regions": self.chk_write_mwg.isChecked(),
+            "write_mp_regions": self.chk_write_mp.isChecked(),
+            "exiftool_batch_size": int(self.spin_batch_size.value()),
+            "exiftool_path": self.exiftool_input.text().strip(),
+            "confidence_threshold": self.thresh_slider.value() / 100.0,
+            "cluster_distance": self.dist_slider.value() / 100.0,
+            "min_det_score": self.det_slider.value() / 100.0,
+            "unnamed_thumb_size": int(self.thumb_slider.value()),
+            "auto_advance_face": self.chk_auto_advance.isChecked(),
+            "show_boxes_default": self.chk_show_boxes.isChecked(),
+        }

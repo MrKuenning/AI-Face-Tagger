@@ -1964,6 +1964,15 @@ class FaceDatabase:
         unassigned = conn.execute(
             "SELECT COUNT(*) AS c FROM faces WHERE status IN ('unassigned', 'suggested')"
         ).fetchone()["c"]
+        named_clusters = conn.execute(
+            "SELECT COUNT(DISTINCT cluster_id) AS c FROM faces "
+            "WHERE status IN ('unassigned', 'suggested') AND cluster_id IS NOT NULL AND cluster_id >= 0"
+        ).fetchone()["c"]
+        singleton_clusters = conn.execute(
+            "SELECT COUNT(*) AS c FROM faces "
+            "WHERE status IN ('unassigned', 'suggested') AND (cluster_id IS NULL OR cluster_id < 0)"
+        ).fetchone()["c"]
+        clusters = int(named_clusters) + int(singleton_clusters)
         ignored = conn.execute(
             "SELECT COUNT(*) AS c FROM faces WHERE status = 'ignored'"
         ).fetchone()["c"]
@@ -1976,6 +1985,76 @@ class FaceDatabase:
             "confirmed": int(confirmed),
             "suggested": int(suggested),
             "unassigned": int(unassigned),
+            "clusters": int(clusters),
             "ignored": int(ignored),
             "dirty": int(dirty),
         }
+
+    def get_all_photos_for_keyword_cleanup(self) -> List[Tuple[int, str, List[str]]]:
+        """
+        Return [(photo_id, path, known_person_names), ...] for every photo in the
+        database, combining existing_people + current confirmed face names.
+        """
+        conn = self._get_conn()
+        photo_rows = conn.execute(
+            "SELECT id, path, existing_people FROM photos ORDER BY path ASC"
+        ).fetchall()
+        face_rows = conn.execute(
+            """
+            SELECT f.photo_id, p.name
+            FROM faces f
+            JOIN people p ON p.id = f.person_id
+            WHERE f.status = 'confirmed' AND p.name IS NOT NULL
+            """
+        ).fetchall()
+        by_photo: Dict[int, List[str]] = {}
+        for fr in face_rows:
+            by_photo.setdefault(int(fr["photo_id"]), []).append(str(fr["name"]))
+
+        out: List[Tuple[int, str, List[str]]] = []
+        for pr in photo_rows:
+            pid = int(pr["id"])
+            names: List[str] = list(by_photo.get(pid, ()))
+            try:
+                ex_ppl = json.loads(pr["existing_people"] or "[]")
+                if isinstance(ex_ppl, list):
+                    names.extend(str(x) for x in ex_ppl if x)
+            except Exception:
+                pass
+            dedup = list(dict.fromkeys(n.strip() for n in names if n and n.strip()))
+            out.append((pid, str(pr["path"]), dedup))
+        return out
+
+    def update_photos_after_keyword_cleanup(
+        self, cleaned: Sequence[Tuple[int, int, float, List[str]]]
+    ) -> None:
+        """
+        Update file_size, mtime, and existing_keywords in SQLite after stripping
+        person names from keywords so incremental scans stay in sync.
+        """
+        if not cleaned:
+            return
+        with self._write_lock:
+            conn = self._get_conn()
+            conn.execute("BEGIN")
+            try:
+                conn.executemany(
+                    """
+                    UPDATE photos
+                    SET file_size = ?, mtime = ?, existing_keywords = ?
+                    WHERE id = ?
+                    """,
+                    [
+                        (
+                            int(new_size),
+                            float(new_mtime),
+                            json.dumps(list(remaining_kw), ensure_ascii=False),
+                            int(photo_id),
+                        )
+                        for photo_id, new_size, new_mtime, remaining_kw in cleaned
+                    ],
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
