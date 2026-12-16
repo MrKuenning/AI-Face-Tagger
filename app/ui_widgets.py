@@ -109,9 +109,25 @@ QLineEdit, QComboBox {
 QLineEdit:focus, QComboBox:focus {
     border: 1px solid #4F8CFF;
 }
+QComboBox {
+    padding-right: 26px;
+}
 QComboBox::drop-down {
-    border: none;
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
     width: 24px;
+    border-left: 1px solid #353B4B;
+    border-top-right-radius: 6px;
+    border-bottom-right-radius: 6px;
+    background-color: #2B303E;
+}
+QComboBox::drop-down:hover {
+    background-color: #353C4E;
+}
+QComboBox::down-arrow {
+    image: url("__CHEVRON_DOWN_URL__");
+    width: 12px;
+    height: 12px;
 }
 QComboBox QAbstractItemView {
     background-color: #242834;
@@ -269,6 +285,14 @@ QMenu::item:selected {
     background-color: #34548F;
 }
 """
+
+
+def build_app_stylesheet(chevron_down_path: Optional[Path] = None) -> str:
+    """Return APP_STYLESHEET with the resolved chevron_down.png URL for QComboBox arrows."""
+    if chevron_down_path is not None and Path(chevron_down_path).is_file():
+        url = Path(chevron_down_path).resolve().as_posix()
+        return APP_STYLESHEET.replace("__CHEVRON_DOWN_URL__", url)
+    return APP_STYLESHEET.replace('image: url("__CHEVRON_DOWN_URL__");', "")
 
 
 # ----------------------------------------------------------------------
@@ -1649,17 +1673,29 @@ class UnnamedClustersWidget(QWidget):
         self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
         top.addWidget(self.sort_combo)
 
-        top.addWidget(QLabel("  Tightness:"))
+        top.addWidget(QLabel("  Clustering:"))
+        lbl_strict = QLabel("Stricter")
+        lbl_strict.setStyleSheet("color: #8C96AE; font-size: 11px;")
+        lbl_strict.setToolTip("Lower values = purer, smaller clusters (fewer mixed people)")
+        top.addWidget(lbl_strict)
         self.dist_slider = QSlider(Qt.Orientation.Horizontal)
         self.dist_slider.setRange(30, 65)  # 0.30 .. 0.65 cosine distance
         self.dist_slider.setValue(45)
-        self.dist_slider.setFixedWidth(130)
+        self.dist_slider.setFixedWidth(120)
+        self.dist_slider.setToolTip(
+            "Left (Stricter / purer clusters)  ←→  Right (Looser / bigger clusters)"
+        )
         self.dist_val_lbl = QLabel("0.45")
         self.dist_val_lbl.setFixedWidth(36)
+        self.dist_val_lbl.setStyleSheet("font-weight: 600; color: #7FB0FF;")
         self.dist_slider.valueChanged.connect(
             lambda v: self.dist_val_lbl.setText(f"{v / 100.0:.2f}")
         )
         top.addWidget(self.dist_slider)
+        lbl_loose = QLabel("Looser")
+        lbl_loose.setStyleSheet("color: #8C96AE; font-size: 11px;")
+        lbl_loose.setToolTip("Higher values = larger clusters across more angles/ages")
+        top.addWidget(lbl_loose)
         top.addWidget(self.dist_val_lbl)
 
         self.btn_recluster = QPushButton("Re-cluster Faces")
@@ -4237,8 +4273,14 @@ class SettingsDialog(QDialog):
         ai_form = QFormLayout(ai_group)
         ai_form.setSpacing(10)
 
+        def _dir_lbl(text: str) -> QLabel:
+            lbl = QLabel(text)
+            lbl.setStyleSheet("color: #8C96AE; font-size: 11px;")
+            return lbl
+
         # Suggestion confidence threshold
         thresh_row = QHBoxLayout()
+        thresh_row.addWidget(_dir_lbl("More Matches"))
         self.thresh_slider = QSlider(Qt.Orientation.Horizontal)
         self.thresh_slider.setRange(35, 85)
         thresh_val = int(round(float(current_settings.get("confidence_threshold", 0.55)) * 100))
@@ -4250,11 +4292,13 @@ class SettingsDialog(QDialog):
             lambda v: self.thresh_val_lbl.setText(f"{v / 100.0:.2f}")
         )
         thresh_row.addWidget(self.thresh_slider, 1)
+        thresh_row.addWidget(_dir_lbl("Stricter"))
         thresh_row.addWidget(self.thresh_val_lbl)
         ai_form.addRow("Suggestion threshold:", thresh_row)
 
         # Cluster similarity distance
         dist_row = QHBoxLayout()
+        dist_row.addWidget(_dir_lbl("Stricter"))
         self.dist_slider = QSlider(Qt.Orientation.Horizontal)
         self.dist_slider.setRange(30, 65)
         dist_val = int(round(float(current_settings.get("cluster_distance", 0.45)) * 100))
@@ -4266,11 +4310,13 @@ class SettingsDialog(QDialog):
             lambda v: self.dist_val_lbl.setText(f"{v / 100.0:.2f}")
         )
         dist_row.addWidget(self.dist_slider, 1)
+        dist_row.addWidget(_dir_lbl("Looser"))
         dist_row.addWidget(self.dist_val_lbl)
         ai_form.addRow("Unnamed cluster distance:", dist_row)
 
         # Minimum face detection confidence
         det_row = QHBoxLayout()
+        det_row.addWidget(_dir_lbl("More Faces"))
         self.det_slider = QSlider(Qt.Orientation.Horizontal)
         self.det_slider.setRange(30, 90)
         det_val = int(round(float(current_settings.get("min_det_score", 0.50)) * 100))
@@ -4282,6 +4328,7 @@ class SettingsDialog(QDialog):
             lambda v: self.det_val_lbl.setText(f"{v / 100.0:.2f}")
         )
         det_row.addWidget(self.det_slider, 1)
+        det_row.addWidget(_dir_lbl("Clearer Only"))
         det_row.addWidget(self.det_val_lbl)
         ai_form.addRow("Min face detection score:", det_row)
 

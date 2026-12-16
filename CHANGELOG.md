@@ -2,6 +2,32 @@
 
 All notable changes to **AI Face Tagger** are documented in this file.
 
+## [1.2] - 2026-12-15
+
+### Added
+- **Docked Photo Tagger + Pop-Out Non-Modal Window:**
+  - Opening any photo or face now displays the Photo Tagger directly inside the main window's right workspace (`← Back` / `Esc` returns to your grid, and the left sidebar stays 100% clickable with no modal blocking).
+  - Click **`Pop Out ↗`** to detach the tagger into a reusable **non-modal** floating window (clicking any new photo or face in the main window updates the open floating window live); click **`↙ Dock`** to snap it back in. Your docked/popped-out preference is saved automatically.
+- **Settings Dialog (`Settings...`):**
+  - Persists **Metadata Export** options (*Also save person names as keyword tags*, *Write Picasa/MWG face regions*, *Write Windows People/WLPG face regions*, *ExifTool batch size*, *Custom ExifTool path*), **AI Recognition & Clustering** thresholds (*Suggestion threshold*, *Unnamed cluster distance*, *Min face detection score*), and **Display & Photo Tagger** workflow toggles (*Default thumbnail size*, *Auto-jump to next untagged face*, *Show face boxes by default*), plus **Reset to Defaults**.
+  - Moved the **Suggestion Threshold** slider out of the main toolbar into **Settings...** for a cleaner top bar.
+- **One-Click Keyword Cleanup Tool:**
+  - Added **"Remove Person Names from Existing Photo Keywords..."** inside **Settings...** to strip person names from `XMP-dc:Subject` & `IPTC:Keywords` across existing library photos while preserving all face regions, non-person keywords, and original file timestamps.
+- **Improved Unnamed Cluster Workflow:**
+  - Added the **Name box**, clickable **`Guess: Name (XX%)`** badge, **`✓ Tag Entire Cluster`**, and **`Ignore Entire Cluster`** buttons directly inside the **`Inspect All`** view.
+  - Clicking any face in a cluster (inline or inside `Inspect All`) now lets you step through every photo in that cluster using **`◀ Prev`** / **`Next Photo ▶`**.
+- **Persistent Crash & Diagnostic Logging:**
+  - Automatically rotates previous `.cache/crash.log` → `.cache/crash.prev.log`, writes rotating `.cache/app.log`, and installs `sys.excepthook`, `threading.excepthook`, and Qt's `qInstallMessageHandler` so unexpected errors are logged and surfaced instead of closing silently.
+
+### Improved & Fixed
+- **Major Scan Performance Optimizations (100k–170k+ Libraries):**
+  - Streams metadata reading & face detection in **200-photo chunks** (progress starts moving within seconds, low RAM usage, instant Cancel, and full resumability).
+  - Added a **4-thread bounded image prefetch pool** + fast libjpeg `draft()` decoding (`max_dim=1600`) with exact full-resolution bounding-box rescaling so GPUs (e.g. RTX 5090) are no longer starved by single-threaded JPEG decoding.
+  - Reduced pure-Python XMP header reads from `2 MB` → `128 KB`, added ExifTool `-fast2`, batched `thumbs.db` commits, and added live discovery counts + scan throughput (`photos/sec`).
+- **Clearer Selected-Face Distinction:** Assigned faces always stay **green** (with a green selection glow and white-bordered `✓ Name (Selected)` badge when selected), while unassigned faces being edited stand out in **blue** (`▶ EDITING: ...`) — giving instant green feedback the moment you assign a face.
+- **Sidebar Layout & Accurate Cluster Counts:** Reorganized the left sidebar into **Library** (top) and **People** (with search & sort directly above the people list), and fixed `Unnamed Clusters` to display the actual cluster count instead of the unassigned face count.
+- **Windowless Windows Launcher & In-Place Release Builder:** Updated `Run (Windows).bat` to launch via `pythonw.exe` (no lingering console window; `--console` available for debugging) and updated `releases/build_exe.bat` to run directly from and output cleanly into `releases/`.
+
 ## [1.1] - 2026-12-15
 
 ### Added

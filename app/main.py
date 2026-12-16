@@ -110,6 +110,7 @@ from ui_widgets import (
     SettingsDialog,
     ThumbnailCache,
     UnnamedClustersWidget,
+    build_app_stylesheet,
 )
 
 APP_VERSION = "1.2"
@@ -2400,7 +2401,7 @@ def main() -> int:
 
     app = QApplication([sys.argv[0], *qt_args])
     app.setStyle("Fusion")
-    app.setStyleSheet(APP_STYLESHEET)
+    app.setStyleSheet(build_app_stylesheet(_resolve_resource("chevron_down.png")))
 
     icon_path = _resolve_resource("icon.ico")
     if not icon_path.is_file():
