@@ -99,15 +99,18 @@ from ui_widgets import (
     AssignPersonDialog,
     FaceGridView,
     FloatingPhotoTaggerWindow,
+    FolderFilterPanel,
     FoldersDialog,
     MergePeopleDialog,
     PeopleSidebarWidget,
     PersonDetailWidget,
     PhotoTaggerWidget,
     PhotosBrowserWidget,
+    SaveErrorReportDialog,
     SettingsDialog,
     ThumbnailCache,
     UnnamedClustersWidget,
+    build_app_stylesheet,
 )
 
 APP_VERSION = "1.2"
@@ -677,6 +680,8 @@ class MainWindow(QMainWindow):
         self._tagger_popped_out = self.db.get_setting("tagger_popped_out", "0") == "1"
         self._tagger_docked_open: bool = False
         self._tagger_window: Optional[FloatingPhotoTaggerWindow] = None
+        self._all_unassigned_faces: List = []
+        self._all_ignored_faces: List = []
 
         self._threshold_debounce = QTimer(self)
         self._threshold_debounce.setSingleShot(True)
@@ -809,6 +814,7 @@ class MainWindow(QMainWindow):
         cg.face_unassign_requested.connect(self._on_unassign_faces)
         cg.face_ignore_requested.connect(self._on_ignore_faces)
         cg.face_set_avatar_requested.connect(self._on_set_person_avatar)
+        cg.face_training_excluded_requested.connect(self._on_set_training_excluded)
 
         # Wire suggestions grid signals
         sg = self.person_view.suggestions_grid
@@ -819,7 +825,7 @@ class MainWindow(QMainWindow):
         sg.face_ignore_requested.connect(self._on_ignore_faces)
         self.stack.addWidget(self.person_view)
 
-        # Page 2: All Unassigned Faces
+        # Page 2: All Unassigned Faces (with Folder Filter)
         unassigned_page = QWidget()
         ul = QVBoxLayout(unassigned_page)
         ul.setContentsMargins(16, 14, 16, 10)
@@ -827,7 +833,15 @@ class MainWindow(QMainWindow):
         u_title = QLabel("All Unassigned Faces")
         u_title.setStyleSheet("font-size: 18px; font-weight: 700; color: #FFFFFF;")
         u_bar.addWidget(u_title)
+        self.unassigned_count_lbl = QLabel("")
+        self.unassigned_count_lbl.setStyleSheet("color: #9CA6BC; margin-left: 8px;")
+        u_bar.addWidget(self.unassigned_count_lbl)
         u_bar.addStretch(1)
+        btn_u_folders = QPushButton("Folders")
+        btn_u_folders.setCheckable(True)
+        btn_u_folders.setChecked(True)
+        btn_u_folders.setToolTip("Show or hide the folder filter sidebar")
+        u_bar.addWidget(btn_u_folders)
         btn_u_assign = QPushButton("Assign Selected to Person...")
         btn_u_assign.setProperty("accent", "primary")
         btn_u_assign.clicked.connect(
@@ -841,15 +855,25 @@ class MainWindow(QMainWindow):
         u_bar.addWidget(btn_u_ignore)
         ul.addLayout(u_bar)
 
+        u_split = QSplitter(Qt.Orientation.Horizontal)
+        self.unassigned_folder_filter = FolderFilterPanel()
+        self.unassigned_folder_filter.filter_changed.connect(self._apply_unassigned_folder_filter)
+        btn_u_folders.toggled.connect(self.unassigned_folder_filter.setVisible)
+        u_split.addWidget(self.unassigned_folder_filter)
+
         self.unassigned_grid = FaceGridView(self.thumb_cache)
         self.unassigned_grid.set_thumb_size(self.unnamed_thumb_size)
         self.unassigned_grid.face_preview_requested.connect(self._open_photo_preview)
         self.unassigned_grid.face_assign_requested.connect(self._prompt_assign_faces)
         self.unassigned_grid.face_ignore_requested.connect(self._on_ignore_faces)
-        ul.addWidget(self.unassigned_grid, 1)
+        u_split.addWidget(self.unassigned_grid)
+        u_split.setStretchFactor(0, 0)
+        u_split.setStretchFactor(1, 1)
+        u_split.setSizes([230, 840])
+        ul.addWidget(u_split, 1)
         self.stack.addWidget(unassigned_page)
 
-        # Page 3: Ignored Faces
+        # Page 3: Ignored Faces (with Folder Filter)
         ignored_page = QWidget()
         il = QVBoxLayout(ignored_page)
         il.setContentsMargins(16, 14, 16, 10)
@@ -857,7 +881,15 @@ class MainWindow(QMainWindow):
         i_title = QLabel("Ignored Faces")
         i_title.setStyleSheet("font-size: 18px; font-weight: 700; color: #FFFFFF;")
         i_bar.addWidget(i_title)
+        self.ignored_count_lbl = QLabel("")
+        self.ignored_count_lbl.setStyleSheet("color: #9CA6BC; margin-left: 8px;")
+        i_bar.addWidget(self.ignored_count_lbl)
         i_bar.addStretch(1)
+        btn_i_folders = QPushButton("Folders")
+        btn_i_folders.setCheckable(True)
+        btn_i_folders.setChecked(True)
+        btn_i_folders.setToolTip("Show or hide the folder filter sidebar")
+        i_bar.addWidget(btn_i_folders)
         btn_i_restore = QPushButton("Restore Selected to Unassigned")
         btn_i_restore.setProperty("accent", "primary")
         btn_i_restore.clicked.connect(
@@ -866,12 +898,22 @@ class MainWindow(QMainWindow):
         i_bar.addWidget(btn_i_restore)
         il.addLayout(i_bar)
 
+        i_split = QSplitter(Qt.Orientation.Horizontal)
+        self.ignored_folder_filter = FolderFilterPanel()
+        self.ignored_folder_filter.filter_changed.connect(self._apply_ignored_folder_filter)
+        btn_i_folders.toggled.connect(self.ignored_folder_filter.setVisible)
+        i_split.addWidget(self.ignored_folder_filter)
+
         self.ignored_grid = FaceGridView(self.thumb_cache, ignored_mode=True)
         self.ignored_grid.set_thumb_size(self.unnamed_thumb_size)
         self.ignored_grid.face_preview_requested.connect(self._open_photo_preview)
         self.ignored_grid.face_assign_requested.connect(self._prompt_assign_faces)
         self.ignored_grid.face_restore_requested.connect(self._on_restore_ignored)
-        il.addWidget(self.ignored_grid, 1)
+        i_split.addWidget(self.ignored_grid)
+        i_split.setStretchFactor(0, 0)
+        i_split.setStretchFactor(1, 1)
+        i_split.setSizes([230, 840])
+        il.addWidget(i_split, 1)
         self.stack.addWidget(ignored_page)
 
         # Page 4: All Photos (Browse by Image + Folder Tree)
@@ -911,6 +953,12 @@ class MainWindow(QMainWindow):
             lambda fid: self._on_ignore_faces([fid])
         )
         self.photo_tagger.delete_face_requested.connect(self._on_delete_face)
+        self.photo_tagger.training_excluded_changed.connect(
+            lambda fid, excl: self._on_set_training_excluded([fid], excl)
+        )
+        self.photo_tagger.save_photo_requested.connect(
+            lambda pid: self._save_selected_photos([pid])
+        )
         self.photo_tagger.close_requested.connect(self._on_tagger_close_requested)
         self.photo_tagger.popout_toggled.connect(self._toggle_tagger_popout)
         self.photo_tagger.title_changed.connect(self._on_tagger_title_changed)
@@ -981,20 +1029,70 @@ class MainWindow(QMainWindow):
             self._refresh_photos_view()
             self.stack.setCurrentIndex(4)
         elif self._current_view == "clusters":
+            self.clusters_view.set_folder_tree(
+                self.db.get_folders(),
+                self.db.get_indexed_folder_counts(),
+            )
             clusters = self.db.get_unnamed_clusters()
-            all_cluster_faces = [f for _, flist in clusters for f in flist]
-            self._attach_best_guesses(all_cluster_faces)
+            # Score up to 3 representative faces per cluster (capped at 4,000 total)
+            # so startup stays fast even on 100k+ face libraries while giving every
+            # visible cluster an accurate Best Guess %.
+            rep_faces: List = []
+            for _, flist in clusters:
+                rep_faces.extend(flist[:3])
+                if len(rep_faces) >= 4000:
+                    break
+            self._attach_best_guesses(rep_faces)
             names = [p.name for p in self.db.get_people_summary()]
             self.clusters_view.set_clusters(clusters, names)
             self.stack.setCurrentIndex(0)
         elif self._current_view == "unassigned":
-            unassigned_faces = self.db.get_unassigned_faces(include_suggested=True)
-            self._attach_best_guesses(unassigned_faces)
-            self.unassigned_grid.set_faces(unassigned_faces)
+            self.unassigned_folder_filter.set_folder_tree(
+                self.db.get_folders(),
+                self.db.get_indexed_folder_counts(),
+            )
+            self._all_unassigned_faces = self.db.get_unassigned_faces(include_suggested=True)
+            self._attach_best_guesses(self._all_unassigned_faces[:4000])
+            self._apply_unassigned_folder_filter()
             self.stack.setCurrentIndex(2)
         elif self._current_view == "ignored":
-            self.ignored_grid.set_faces(self.db.get_ignored_faces())
+            self.ignored_folder_filter.set_folder_tree(
+                self.db.get_folders(),
+                self.db.get_indexed_folder_counts(),
+            )
+            self._all_ignored_faces = self.db.get_ignored_faces()
+            self._apply_ignored_folder_filter()
             self.stack.setCurrentIndex(3)
+
+    def _apply_unassigned_folder_filter(self) -> None:
+        sel = self.unassigned_folder_filter.selected_folder()
+        if sel:
+            filtered = [
+                f for f in self._all_unassigned_faces
+                if self.unassigned_folder_filter.matches_path(f.photo_path)
+            ]
+            self.unassigned_count_lbl.setText(
+                f"{len(filtered):,} face(s) in {os.path.basename(sel) or sel}"
+            )
+        else:
+            filtered = self._all_unassigned_faces
+            self.unassigned_count_lbl.setText(f"{len(filtered):,} face(s)")
+        self.unassigned_grid.set_faces(filtered)
+
+    def _apply_ignored_folder_filter(self) -> None:
+        sel = self.ignored_folder_filter.selected_folder()
+        if sel:
+            filtered = [
+                f for f in self._all_ignored_faces
+                if self.ignored_folder_filter.matches_path(f.photo_path)
+            ]
+            self.ignored_count_lbl.setText(
+                f"{len(filtered):,} face(s) in {os.path.basename(sel) or sel}"
+            )
+        else:
+            filtered = self._all_ignored_faces
+            self.ignored_count_lbl.setText(f"{len(filtered):,} face(s)")
+        self.ignored_grid.set_faces(filtered)
 
     def _refresh_photos_view(self) -> None:
         self.photos_view.set_folder_tree(
@@ -1018,7 +1116,12 @@ class MainWindow(QMainWindow):
         people = self.db.get_people_summary(query, sort_by=self.people_sort_mode)
         stats = self.db.get_library_stats()
         self.sidebar.update_counts(
-            stats["clusters"], stats["unassigned"], stats["ignored"], stats["photos"]
+            stats["clusters"],
+            stats["unassigned"],
+            stats["ignored"],
+            stats["photos"],
+            people_count=stats["people"],
+            confirmed_count=stats["confirmed"],
         )
         self.sidebar.set_people(people, self._selected_person_id)
 
@@ -1052,11 +1155,11 @@ class MainWindow(QMainWindow):
     def _refresh_status_stats(self) -> None:
         stats = self.db.get_library_stats()
         self.stats_label.setText(
-            f"Photos: {stats['photos']}  |  People: {stats['people']}  |  "
-            f"Confirmed: {stats['confirmed']}  |  Suggestions: {stats['suggested']}"
+            f"Photos: {stats['photos']:,}  |  People: {stats['people']:,}  |  "
+            f"Tagged Faces: {stats['confirmed']:,}  |  Suggestions: {stats['suggested']:,}"
         )
         dirty = stats["dirty"]
-        self.btn_save_tags.setText(f"Save Pending Tags to Photos ({dirty})")
+        self.btn_save_tags.setText(f"Save Pending Tags to Photos ({dirty:,})")
         self.btn_save_tags.setEnabled(dirty > 0 and self._active_worker is None)
 
     def _exit_docked_tagger_if_open(self) -> None:
@@ -1617,6 +1720,15 @@ class MainWindow(QMainWindow):
         self._refresh_all_views()
         self._trigger_recalculate(also_cluster=False)
 
+    def _on_set_training_excluded(self, face_ids: List[int], excluded: bool) -> None:
+        if not face_ids:
+            return
+        self.db.set_faces_training_excluded(face_ids, excluded)
+        self._refresh_all_views()
+        self._trigger_recalculate(also_cluster=False)
+        action_txt = "excluded from" if excluded else "included in"
+        self.status_msg.setText(f"{len(face_ids)} face(s) {action_txt} AI training.")
+
     def _get_ranked_candidates_for_face(self, face_id: int):
         """
         Return (top_matches, all_people_sorted) for the photo viewer's right-side picker:
@@ -2060,12 +2172,15 @@ class MainWindow(QMainWindow):
                     ]
                     if not other_errors:
                         return
-            sample = "\n".join(f"• {os.path.basename(p)}: {e}" for p, e in result.failed[:8])
-            QMessageBox.warning(
-                self,
-                "Metadata Save Completed with Errors",
-                f"Updated {ok_cnt} photo(s), but {err_cnt} failed:\n\n{sample}",
-            )
+                    for fp, ferr in other_errors:
+                        logger.warning("Metadata save failed for %s: %s", fp, ferr)
+                    dlg = SaveErrorReportDialog(ok_cnt, other_errors, self)
+                    dlg.exec()
+                    return
+            for fp, ferr in result.failed:
+                logger.warning("Metadata save failed for %s: %s", fp, ferr)
+            dlg = SaveErrorReportDialog(ok_cnt, result.failed, self)
+            dlg.exec()
         else:
             QMessageBox.information(
                 self,
@@ -2286,7 +2401,7 @@ def main() -> int:
 
     app = QApplication([sys.argv[0], *qt_args])
     app.setStyle("Fusion")
-    app.setStyleSheet(APP_STYLESHEET)
+    app.setStyleSheet(build_app_stylesheet(_resolve_resource("chevron_down.png")))
 
     icon_path = _resolve_resource("icon.ico")
     if not icon_path.is_file():

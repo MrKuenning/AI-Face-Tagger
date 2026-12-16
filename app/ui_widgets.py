@@ -37,6 +37,7 @@ from PyQt6.QtGui import (
 )
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QCompleter,
@@ -55,6 +56,7 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -107,9 +109,25 @@ QLineEdit, QComboBox {
 QLineEdit:focus, QComboBox:focus {
     border: 1px solid #4F8CFF;
 }
+QComboBox {
+    padding-right: 26px;
+}
 QComboBox::drop-down {
-    border: none;
+    subcontrol-origin: padding;
+    subcontrol-position: top right;
     width: 24px;
+    border-left: 1px solid #353B4B;
+    border-top-right-radius: 6px;
+    border-bottom-right-radius: 6px;
+    background-color: #2B303E;
+}
+QComboBox::drop-down:hover {
+    background-color: #353C4E;
+}
+QComboBox::down-arrow {
+    image: url("__CHEVRON_DOWN_URL__");
+    width: 12px;
+    height: 12px;
 }
 QComboBox QAbstractItemView {
     background-color: #242834;
@@ -267,6 +285,14 @@ QMenu::item:selected {
     background-color: #34548F;
 }
 """
+
+
+def build_app_stylesheet(chevron_down_path: Optional[Path] = None) -> str:
+    """Return APP_STYLESHEET with the resolved chevron_down.png URL for QComboBox arrows."""
+    if chevron_down_path is not None and Path(chevron_down_path).is_file():
+        url = Path(chevron_down_path).resolve().as_posix()
+        return APP_STYLESHEET.replace("__CHEVRON_DOWN_URL__", url)
+    return APP_STYLESHEET.replace('image: url("__CHEVRON_DOWN_URL__");', "")
 
 
 # ----------------------------------------------------------------------
@@ -582,6 +608,7 @@ class FaceGridView(QListView):
     face_ignore_requested = pyqtSignal(list)     # List[int] face_ids
     face_restore_requested = pyqtSignal(list)    # List[int] face_ids
     face_set_avatar_requested = pyqtSignal(int)  # face_id
+    face_training_excluded_requested = pyqtSignal(list, bool)  # List[int] face_ids, excluded
 
     def __init__(
         self,
@@ -695,6 +722,18 @@ class FaceGridView(QListView):
                 act_avatar = QAction("Set as Person Avatar", self)
                 act_avatar.triggered.connect(lambda: self.face_set_avatar_requested.emit(faces[0].id))
                 menu.addAction(act_avatar)
+            all_excluded = all(f.exclude_from_training for f in faces)
+            if all_excluded:
+                act_train = QAction(f"Include in AI Training ({len(ids)})", self)
+                act_train.triggered.connect(
+                    lambda: self.face_training_excluded_requested.emit(ids, False)
+                )
+            else:
+                act_train = QAction(f"Exclude from AI Training ({len(ids)})", self)
+                act_train.triggered.connect(
+                    lambda: self.face_training_excluded_requested.emit(ids, True)
+                )
+            menu.addAction(act_train)
             act_unassign = QAction(f"Remove from Person ({len(ids)})", self)
             act_unassign.triggered.connect(lambda: self.face_unassign_requested.emit(ids))
             menu.addAction(act_unassign)
@@ -869,9 +908,21 @@ class PeopleSidebarWidget(QWidget):
         sep.setStyleSheet("background-color: #2A2F3D; max-height: 1px; border: none; margin: 6px 0 4px 0;")
         layout.addWidget(sep)
 
-        people_title = QLabel("People")
-        people_title.setStyleSheet("font-size: 15px; font-weight: 700; color: #FFFFFF; border: none; padding: 2px 4px;")
-        layout.addWidget(people_title)
+        people_hdr = QHBoxLayout()
+        people_hdr.setContentsMargins(0, 0, 0, 0)
+        people_hdr.setSpacing(6)
+        self.people_title = QLabel("People (0)")
+        self.people_title.setStyleSheet(
+            "font-size: 15px; font-weight: 700; color: #FFFFFF; border: none; padding: 2px 4px;"
+        )
+        people_hdr.addWidget(self.people_title)
+        people_hdr.addStretch(1)
+        self.tagged_count_lbl = QLabel("0 tagged")
+        self.tagged_count_lbl.setStyleSheet(
+            "font-size: 12px; font-weight: 600; color: #2ECC71; border: none; padding: 2px 4px;"
+        )
+        people_hdr.addWidget(self.tagged_count_lbl)
+        layout.addLayout(people_hdr)
 
         self.search_input = QLineEdit()
         self.search_input.setPlaceholderText("Search people...")
@@ -928,11 +979,15 @@ class PeopleSidebarWidget(QWidget):
         unassigned_count: int,
         ignored_count: int,
         photos_count: int = 0,
+        people_count: int = 0,
+        confirmed_count: int = 0,
     ) -> None:
         self.btn_photos.setText(f"All Photos ({photos_count:,})")
         self.btn_clusters.setText(f"Unnamed Clusters ({clusters_count:,})")
         self.btn_unassigned.setText(f"All Unassigned Faces ({unassigned_count:,})")
         self.btn_ignored.setText(f"Ignored Faces ({ignored_count:,})")
+        self.people_title.setText(f"People ({people_count:,})")
+        self.tagged_count_lbl.setText(f"{confirmed_count:,} tagged")
 
     def set_people(self, people: Sequence[PersonSummary], selected_person_id: Optional[int] = None) -> None:
         self.people_list.blockSignals(True)
@@ -1320,14 +1375,27 @@ class ClusterRowCard(QFrame):
         if best_guess is not None:
             g_name, g_score = best_guess
             pct = int(round(g_score * 100))
-            btn_guess = QPushButton(f"Guess: {g_name} ({pct}%)")
-            btn_guess.setToolTip(f"Click to fill '{g_name}' into the name box")
-            badge_border = "#2EB86B" if pct >= 70 else ("#D97706" if pct >= 55 else "#475569")
-            btn_guess.setStyleSheet(
-                f"background-color: #232836; border: 1px solid {badge_border}; "
-                "border-radius: 12px; padding: 4px 10px; color: #E2E8F0; font-size: 12px;"
+            btn_guess = QPushButton(f"✓ Tag as {g_name} ({pct}%)")
+            btn_guess.setToolTip(
+                f"One-click: immediately tag all {len(faces)} face(s) in this cluster as '{g_name}'"
             )
-            btn_guess.clicked.connect(lambda _=False, n=g_name: self._fill_guess(n))
+            if pct >= 70:
+                bg, bg_hov, border = "#1F7A46", "#259656", "#2ECC71"
+            elif pct >= 55:
+                bg, bg_hov, border = "#8A5409", "#A6650B", "#F59E0B"
+            else:
+                bg, bg_hov, border = "#2A3244", "#364158", "#64748B"
+            btn_guess.setStyleSheet(
+                f"""
+                QPushButton {{
+                    background-color: {bg}; border: 1px solid {border};
+                    border-radius: 12px; padding: 5px 12px; color: #FFFFFF;
+                    font-size: 12px; font-weight: 700;
+                }}
+                QPushButton:hover {{ background-color: {bg_hov}; }}
+                """
+            )
+            btn_guess.clicked.connect(lambda _=False, n=g_name: self._tag_as_guess(n))
             top.addWidget(btn_guess)
 
         btn_tag = QPushButton("Tag Cluster")
@@ -1383,14 +1451,174 @@ class ClusterRowCard(QFrame):
         strip_scroll.setWidget(strip_host)
         outer.addWidget(strip_scroll)
 
-    def _fill_guess(self, name: str) -> None:
-        self.name_combo.setEditText(name)
-        self.name_combo.setFocus()
+    def _tag_as_guess(self, name: str) -> None:
+        if name:
+            self.tag_cluster.emit([f.id for f in self._faces], name)
 
     def _on_tag(self) -> None:
         name = self.name_combo.currentText().strip()
         if name:
             self.tag_cluster.emit([f.id for f in self._faces], name)
+
+
+class FolderFilterPanel(QWidget):
+    """
+    Reusable hierarchical folder filter tree (All Folders + source folders +
+    nested subfolders + Include subfolders checkbox) for filtering face grids
+    and unnamed clusters by folder.
+    """
+
+    filter_changed = pyqtSignal()
+
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._selected_folder: Optional[str] = None
+        self.setMinimumWidth(190)
+        self.setMaximumWidth(340)
+
+        fl = QVBoxLayout(self)
+        fl.setContentsMargins(0, 0, 4, 0)
+        fl.setSpacing(6)
+
+        hdr = QLabel("Filter by Folder")
+        hdr.setStyleSheet("font-weight: 600; color: #C6CEDE; padding: 2px 4px;")
+        fl.addWidget(hdr)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.setStyleSheet(
+            """
+            QTreeWidget {
+                background-color: #1B1E26;
+                border: 1px solid #2B303D;
+                border-radius: 8px;
+                padding: 4px;
+            }
+            QTreeWidget::item {
+                padding: 4px 6px;
+                border-radius: 4px;
+            }
+            QTreeWidget::item:selected {
+                background-color: #2B3B5C;
+                color: #FFFFFF;
+            }
+            QTreeWidget::item:hover:!selected {
+                background-color: #232734;
+            }
+            """
+        )
+        self.tree.currentItemChanged.connect(self._on_selected)
+        fl.addWidget(self.tree, 1)
+
+        self.chk_subfolders = QCheckBox("Include subfolders")
+        self.chk_subfolders.setChecked(True)
+        self.chk_subfolders.toggled.connect(lambda _: self.filter_changed.emit())
+        fl.addWidget(self.chk_subfolders)
+
+    def selected_folder(self) -> Optional[str]:
+        return self._selected_folder
+
+    def include_subfolders(self) -> bool:
+        return self.chk_subfolders.isChecked()
+
+    def matches_path(self, photo_path: str) -> bool:
+        if not self._selected_folder:
+            return True
+        norm_p = os.path.normcase(os.path.normpath(photo_path))
+        norm_f = os.path.normcase(os.path.normpath(self._selected_folder))
+        if self.chk_subfolders.isChecked():
+            pref = norm_f if norm_f.endswith(os.sep) else norm_f + os.sep
+            return norm_p.startswith(pref)
+        return os.path.normcase(os.path.dirname(norm_p)) == norm_f
+
+    def set_folder_tree(
+        self,
+        source_folders: Sequence[str],
+        indexed_folder_counts: Dict[str, Tuple[int, int]],
+    ) -> None:
+        prev_selected = self._selected_folder
+        self.tree.blockSignals(True)
+        self.tree.clear()
+
+        total_photos = sum(c for c, _ in indexed_folder_counts.values())
+        root_all = QTreeWidgetItem([f"All Folders ({total_photos:,})"])
+        root_all.setData(0, Qt.ItemDataRole.UserRole, None)
+        self.tree.addTopLevelItem(root_all)
+
+        norm_sources = [os.path.normpath(os.path.abspath(f)) for f in source_folders]
+        anchors: List[str] = list(dict.fromkeys(norm_sources))
+        for folder in sorted(indexed_folder_counts.keys()):
+            f_low = os.path.normcase(folder)
+            matched = False
+            for a in anchors:
+                a_low = os.path.normcase(a)
+                pref = a_low if a_low.endswith(os.sep) else a_low + os.sep
+                if f_low == a_low or f_low.startswith(pref):
+                    matched = True
+                    break
+            if not matched:
+                anchors.append(folder)
+
+        def _subtree_count(dir_path: str) -> int:
+            d_low = os.path.normcase(dir_path)
+            pref = d_low if d_low.endswith(os.sep) else d_low + os.sep
+            return sum(
+                cnt
+                for f, (cnt, _) in indexed_folder_counts.items()
+                if os.path.normcase(f) == d_low or os.path.normcase(f).startswith(pref)
+            )
+
+        selected_item: Optional[QTreeWidgetItem] = root_all if prev_selected is None else None
+        node_map: Dict[str, QTreeWidgetItem] = {}
+
+        for anchor in anchors:
+            tot = _subtree_count(anchor)
+            anchor_item = QTreeWidgetItem([f"{anchor} ({tot:,})"])
+            anchor_item.setData(0, Qt.ItemDataRole.UserRole, anchor)
+            anchor_item.setToolTip(0, anchor)
+            self.tree.addTopLevelItem(anchor_item)
+            node_map[os.path.normcase(anchor)] = anchor_item
+            if prev_selected and os.path.normcase(prev_selected) == os.path.normcase(anchor):
+                selected_item = anchor_item
+
+            a_low = os.path.normcase(anchor)
+            a_pref = a_low if a_low.endswith(os.sep) else a_low + os.sep
+            subfolders = sorted(
+                f for f in indexed_folder_counts.keys() if os.path.normcase(f).startswith(a_pref)
+            )
+            for sub in subfolders:
+                rel = os.path.relpath(sub, anchor)
+                parts = Path(rel).parts
+                cur_path = anchor
+                parent_item = anchor_item
+                for part in parts:
+                    cur_path = os.path.normpath(os.path.join(cur_path, part))
+                    cur_key = os.path.normcase(cur_path)
+                    if cur_key not in node_map:
+                        s_tot = _subtree_count(cur_path)
+                        child_item = QTreeWidgetItem([f"{part} ({s_tot:,})"])
+                        child_item.setData(0, Qt.ItemDataRole.UserRole, cur_path)
+                        child_item.setToolTip(0, cur_path)
+                        parent_item.addChild(child_item)
+                        node_map[cur_key] = child_item
+                        if prev_selected and cur_key == os.path.normcase(prev_selected):
+                            selected_item = child_item
+                    parent_item = node_map[cur_key]
+            anchor_item.setExpanded(True)
+
+        if selected_item is None:
+            selected_item = root_all
+            self._selected_folder = None
+        self.tree.setCurrentItem(selected_item)
+        self.tree.blockSignals(False)
+
+    def _on_selected(
+        self, current: Optional[QTreeWidgetItem], _prev: Optional[QTreeWidgetItem]
+    ) -> None:
+        if current is None:
+            return
+        self._selected_folder = current.data(0, Qt.ItemDataRole.UserRole)
+        self.filter_changed.emit()
 
 
 class UnnamedClustersWidget(QWidget):
@@ -1410,6 +1638,7 @@ class UnnamedClustersWidget(QWidget):
     def __init__(self, thumb_cache: ThumbnailCache, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._cache = thumb_cache
+        self._raw_clusters: List[Tuple[int, List[FaceRecord]]] = []
         self._all_clusters: List[Tuple[int, List[FaceRecord]]] = []
         self._people_names: List[str] = []
         self._inspected_faces: List[FaceRecord] = []
@@ -1432,23 +1661,41 @@ class UnnamedClustersWidget(QWidget):
         top.addWidget(self.summary_lbl)
         top.addStretch(1)
 
+        self.btn_folders_toggle = QPushButton("Folders")
+        self.btn_folders_toggle.setCheckable(True)
+        self.btn_folders_toggle.setChecked(True)
+        self.btn_folders_toggle.setToolTip("Show or hide the folder filter sidebar")
+        top.addWidget(self.btn_folders_toggle)
+
         self.sort_combo = QComboBox()
         self.sort_combo.addItem("Sort: Best Guess %", "guess_desc")
         self.sort_combo.addItem("Sort: Cluster Size", "size_desc")
         self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
         top.addWidget(self.sort_combo)
 
-        top.addWidget(QLabel("  Tightness:"))
+        top.addWidget(QLabel("  Clustering:"))
+        lbl_strict = QLabel("Stricter")
+        lbl_strict.setStyleSheet("color: #8C96AE; font-size: 11px;")
+        lbl_strict.setToolTip("Lower values = purer, smaller clusters (fewer mixed people)")
+        top.addWidget(lbl_strict)
         self.dist_slider = QSlider(Qt.Orientation.Horizontal)
         self.dist_slider.setRange(30, 65)  # 0.30 .. 0.65 cosine distance
         self.dist_slider.setValue(45)
-        self.dist_slider.setFixedWidth(130)
+        self.dist_slider.setFixedWidth(120)
+        self.dist_slider.setToolTip(
+            "Left (Stricter / purer clusters)  ←→  Right (Looser / bigger clusters)"
+        )
         self.dist_val_lbl = QLabel("0.45")
         self.dist_val_lbl.setFixedWidth(36)
+        self.dist_val_lbl.setStyleSheet("font-weight: 600; color: #7FB0FF;")
         self.dist_slider.valueChanged.connect(
             lambda v: self.dist_val_lbl.setText(f"{v / 100.0:.2f}")
         )
         top.addWidget(self.dist_slider)
+        lbl_loose = QLabel("Looser")
+        lbl_loose.setStyleSheet("color: #8C96AE; font-size: 11px;")
+        lbl_loose.setToolTip("Higher values = larger clusters across more angles/ages")
+        top.addWidget(lbl_loose)
         top.addWidget(self.dist_val_lbl)
 
         self.btn_recluster = QPushButton("Re-cluster Faces")
@@ -1458,6 +1705,13 @@ class UnnamedClustersWidget(QWidget):
         )
         top.addWidget(self.btn_recluster)
         layout.addLayout(top)
+
+        # Splitter: Left Folder Filter Tree | Right Cluster Stack
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.folder_filter = FolderFilterPanel()
+        self.folder_filter.filter_changed.connect(self._apply_folder_filter)
+        self.btn_folders_toggle.toggled.connect(self.folder_filter.setVisible)
+        self.splitter.addWidget(self.folder_filter)
 
         # Stacked widget: page 0 = cluster cards list, page 1 = inspect single cluster grid
         self.stack = QStackedWidget()
@@ -1535,8 +1789,22 @@ class UnnamedClustersWidget(QWidget):
         )
         insp_layout.addWidget(self.inspect_grid, 1)
         self.stack.addWidget(inspect_page)
+        self.splitter.addWidget(self.stack)
+        self.splitter.setStretchFactor(0, 0)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([230, 840])
 
-        layout.addWidget(self.stack, 1)
+        layout.addWidget(self.splitter, 1)
+
+    def set_folder_tree(
+        self,
+        source_folders: Sequence[str],
+        indexed_folder_counts: Dict[str, Tuple[int, int]],
+    ) -> None:
+        self.folder_filter.set_folder_tree(source_folders, indexed_folder_counts)
+
+    def _apply_folder_filter(self) -> None:
+        self._rebuild_filtered_clusters()
 
     def set_thumb_size(self, thumb_size: int, rebuild: bool = True) -> None:
         new_sz = max(72, min(260, int(thumb_size)))
@@ -1587,8 +1855,23 @@ class UnnamedClustersWidget(QWidget):
         clusters: List[Tuple[int, List[FaceRecord]]],
         people_names: Sequence[str],
     ) -> None:
+        self._raw_clusters = list(clusters)
+        self._people_names = list(people_names)
+        self._rebuild_filtered_clusters()
+
+    def _rebuild_filtered_clusters(self) -> None:
+        sel_folder = self.folder_filter.selected_folder()
+        if sel_folder:
+            filtered: List[Tuple[int, List[FaceRecord]]] = []
+            for cid, flist in self._raw_clusters:
+                kept = [f for f in flist if self.folder_filter.matches_path(f.photo_path)]
+                if kept:
+                    filtered.append((cid, kept))
+        else:
+            filtered = list(self._raw_clusters)
+
         mode = self.current_sort_mode()
-        ordered = list(clusters)
+        ordered = list(filtered)
         if mode == "guess_desc":
             ordered.sort(
                 key=lambda item: (-self._cluster_best_score(item[1]), -len(item[1]), item[0])
@@ -1599,24 +1882,29 @@ class UnnamedClustersWidget(QWidget):
             )
 
         self._all_clusters = ordered
-        self._people_names = list(people_names)
         self._shown_count = 0
         self.stack.setCurrentIndex(0)
 
-        total_faces = sum(len(f) for _, f in clusters)
-        multi = sum(1 for _, f in clusters if len(f) > 1)
+        total_faces = sum(len(f) for _, f in ordered)
+        multi = sum(1 for _, f in ordered if len(f) > 1)
+        folder_suffix = f"  •  Folder: {os.path.basename(sel_folder) or sel_folder}" if sel_folder else ""
         self.summary_lbl.setText(
-            f"{multi} multi-face cluster{'s' if multi != 1 else ''}  •  "
-            f"{len(clusters)} total groups  •  {total_faces} unassigned faces"
+            f"{multi:,} multi-face cluster{'s' if multi != 1 else ''}  •  "
+            f"{len(ordered):,} total groups  •  {total_faces:,} unassigned faces{folder_suffix}"
         )
 
         self._clear_cards()
-        if not clusters:
-            empty = QLabel(
-                "No unassigned faces to cluster.\n"
-                "Drag & drop photos or folders here for quick detection, use Quick Scan, "
-                "or configure permanent library folders."
+        if not ordered:
+            empty_msg = (
+                "No unassigned faces in the selected folder."
+                if sel_folder
+                else (
+                    "No unassigned faces to cluster.\n"
+                    "Drag & drop photos or folders here for quick detection, use Quick Scan, "
+                    "or configure permanent library folders."
+                )
             )
+            empty = QLabel(empty_msg)
             empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
             empty.setStyleSheet("color: #7D879E; font-size: 14px; padding: 60px;")
             self.cards_layout.insertWidget(0, empty)
@@ -1693,12 +1981,25 @@ class UnnamedClustersWidget(QWidget):
             self.insp_name_combo.lineEdit().setPlaceholderText(
                 f"Best guess: {g_name} ({pct}%)"
             )
-            self.insp_btn_guess.setText(f"Guess: {g_name} ({pct}%)")
-            self.insp_btn_guess.setToolTip(f"Click to fill '{g_name}' into the name box")
-            badge_border = "#2EB86B" if pct >= 70 else ("#D97706" if pct >= 55 else "#475569")
+            self.insp_btn_guess.setText(f"✓ Tag as {g_name} ({pct}%)")
+            self.insp_btn_guess.setToolTip(
+                f"One-click: immediately tag all {len(faces)} face(s) in this cluster as '{g_name}'"
+            )
+            if pct >= 70:
+                bg, bg_hov, border = "#1F7A46", "#259656", "#2ECC71"
+            elif pct >= 55:
+                bg, bg_hov, border = "#8A5409", "#A6650B", "#F59E0B"
+            else:
+                bg, bg_hov, border = "#2A3244", "#364158", "#64748B"
             self.insp_btn_guess.setStyleSheet(
-                f"background-color: #232836; border: 1px solid {badge_border}; "
-                "border-radius: 12px; padding: 4px 10px; color: #E2E8F0; font-size: 12px;"
+                f"""
+                QPushButton {{
+                    background-color: {bg}; border: 1px solid {border};
+                    border-radius: 12px; padding: 5px 12px; color: #FFFFFF;
+                    font-size: 12px; font-weight: 700;
+                }}
+                QPushButton:hover {{ background-color: {bg_hov}; }}
+                """
             )
             self.insp_btn_guess.setVisible(True)
         else:
@@ -1710,9 +2011,10 @@ class UnnamedClustersWidget(QWidget):
         self.stack.setCurrentIndex(1)
 
     def _fill_inspected_guess(self) -> None:
-        if self._insp_best_guess_name:
-            self.insp_name_combo.setEditText(self._insp_best_guess_name)
-            self.insp_name_combo.setFocus()
+        if self._insp_best_guess_name and self._inspected_faces:
+            self.tag_cluster_requested.emit(
+                [f.id for f in self._inspected_faces], self._insp_best_guess_name
+            )
 
     def _tag_inspected_cluster(self) -> None:
         name = self.insp_name_combo.currentText().strip()
@@ -2180,7 +2482,18 @@ class PhotosBrowserWidget(QWidget):
 
     def set_photos(self, photos: List[PhotoSummary]) -> None:
         self.model.set_photos(photos)
-        self.count_lbl.setText(f"{len(photos)} photo{'s' if len(photos) != 1 else ''}")
+        total = len(photos)
+        fully_tagged = sum(1 for p in photos if p.total_faces > 0 and p.unassigned_faces == 0)
+        needs_tags = sum(1 for p in photos if p.unassigned_faces > 0)
+        no_faces = total - fully_tagged - needs_tags
+        parts = [
+            f"<b>{total:,}</b> photo{'s' if total != 1 else ''}",
+            f"<span style='color:#2ECC71; font-weight:600;'>{fully_tagged:,} fully tagged</span>",
+            f"<span style='color:#F59E0B; font-weight:600;'>{needs_tags:,} need tags</span>",
+        ]
+        if no_faces > 0:
+            parts.append(f"<span style='color:#7D879E;'>{no_faces:,} no faces</span>")
+        self.count_lbl.setText("  •  ".join(parts))
         self._update_save_folder_button()
 
     def _update_save_folder_button(self) -> None:
@@ -2841,6 +3154,8 @@ class PhotoTaggerWidget(QWidget):
     unassign_face_requested = pyqtSignal(int)     # face_id
     ignore_face_requested = pyqtSignal(int)       # face_id
     delete_face_requested = pyqtSignal(int)       # face_id
+    training_excluded_changed = pyqtSignal(int, bool)  # face_id, excluded
+    save_photo_requested = pyqtSignal(int)        # photo_id (write metadata to this single photo)
     close_requested = pyqtSignal()                # Back / Close / Esc
     popout_toggled = pyqtSignal()                 # Pop Out ↗ / ↙ Dock
     title_changed = pyqtSignal(str)               # updated window title
@@ -2945,6 +3260,14 @@ class PhotoTaggerWidget(QWidget):
         self.btn_maximize.setVisible(False)
         self.btn_maximize.clicked.connect(self._toggle_maximize)
         top.addWidget(self.btn_maximize)
+
+        self.btn_save_photo = QPushButton("Save Tags to File")
+        self.btn_save_photo.setProperty("accent", "warning")
+        self.btn_save_photo.setToolTip(
+            "Write face tags directly to this single photo file right now (preserves file timestamp)"
+        )
+        self.btn_save_photo.clicked.connect(self._on_save_current_photo)
+        top.addWidget(self.btn_save_photo)
 
         btn_open = QPushButton("Open Folder")
         btn_open.clicked.connect(self._open_folder)
@@ -3097,6 +3420,15 @@ class PhotoTaggerWidget(QWidget):
         act_row.addWidget(self.btn_unassign, 1)
         sp_layout.addLayout(act_row)
 
+        self.chk_exclude_training = QCheckBox("Exclude from AI Training (keep tag, don't learn from this face)")
+        self.chk_exclude_training.setToolTip(
+            "Useful for blurry, side-profile, back-of-head, or costumed photos: keeps the person tag "
+            "and metadata, but stops the AI from using this face to match other photos."
+        )
+        self.chk_exclude_training.setStyleSheet("color: #9CA6BC; font-size: 11px;")
+        self.chk_exclude_training.toggled.connect(self._on_exclude_training_toggled)
+        sp_layout.addWidget(self.chk_exclude_training)
+
         # Large, easy-to-click ranked contenders + all people list
         self.candidate_list = QListWidget()
         self.candidate_list.setStyleSheet("QListWidget { background: transparent; border: none; }")
@@ -3221,6 +3553,11 @@ class PhotoTaggerWidget(QWidget):
         cur = self._current_photo()
         if cur is not None:
             reveal_in_file_manager(cur[1])
+
+    def _on_save_current_photo(self) -> None:
+        cur = self._current_photo()
+        if cur is not None:
+            self.save_photo_requested.emit(int(cur[0]))
 
     def _on_toggle_boxes(self, checked: bool) -> None:
         self.canvas.set_show_boxes(checked)
@@ -3365,10 +3702,25 @@ class PhotoTaggerWidget(QWidget):
         if face is None:
             self.selected_face_thumb.clear()
             self.name_input.set_prefilled_text("")
+            self.chk_exclude_training.blockSignals(True)
+            self.chk_exclude_training.setChecked(False)
+            self.chk_exclude_training.setEnabled(False)
+            self.chk_exclude_training.blockSignals(False)
             self._top_matches = []
             self._all_people_items = []
             self._populate_candidate_list("")
             return
+
+        self.chk_exclude_training.blockSignals(True)
+        is_manual = face.det_score <= 0.0
+        self.chk_exclude_training.setChecked(bool(face.exclude_from_training or is_manual))
+        self.chk_exclude_training.setEnabled(not is_manual)
+        self.chk_exclude_training.setText(
+            "Manual box (automatically excluded from AI training)"
+            if is_manual
+            else "Exclude from AI Training (keep tag, don't learn from this face)"
+        )
+        self.chk_exclude_training.blockSignals(False)
 
         if self._thumb_cache is not None:
             self.selected_face_thumb.setPixmap(
@@ -3527,6 +3879,12 @@ class PhotoTaggerWidget(QWidget):
             self.delete_face_requested.emit(int(fid))
             self._active_face_id = None
             self._reload_faces_after_edit(advance_to_next_unassigned=True)
+
+    def _on_exclude_training_toggled(self, checked: bool) -> None:
+        fid = self.face_selector.currentData()
+        if fid is not None:
+            self.training_excluded_changed.emit(int(fid), bool(checked))
+            self._reload_faces_after_edit(advance_to_next_unassigned=False)
 
     @staticmethod
     def _load_full_pixmap(photo_path: str) -> Tuple[QPixmap, int, int]:
@@ -3915,8 +4273,14 @@ class SettingsDialog(QDialog):
         ai_form = QFormLayout(ai_group)
         ai_form.setSpacing(10)
 
+        def _dir_lbl(text: str) -> QLabel:
+            lbl = QLabel(text)
+            lbl.setStyleSheet("color: #8C96AE; font-size: 11px;")
+            return lbl
+
         # Suggestion confidence threshold
         thresh_row = QHBoxLayout()
+        thresh_row.addWidget(_dir_lbl("More Matches"))
         self.thresh_slider = QSlider(Qt.Orientation.Horizontal)
         self.thresh_slider.setRange(35, 85)
         thresh_val = int(round(float(current_settings.get("confidence_threshold", 0.55)) * 100))
@@ -3928,11 +4292,13 @@ class SettingsDialog(QDialog):
             lambda v: self.thresh_val_lbl.setText(f"{v / 100.0:.2f}")
         )
         thresh_row.addWidget(self.thresh_slider, 1)
+        thresh_row.addWidget(_dir_lbl("Stricter"))
         thresh_row.addWidget(self.thresh_val_lbl)
         ai_form.addRow("Suggestion threshold:", thresh_row)
 
         # Cluster similarity distance
         dist_row = QHBoxLayout()
+        dist_row.addWidget(_dir_lbl("Stricter"))
         self.dist_slider = QSlider(Qt.Orientation.Horizontal)
         self.dist_slider.setRange(30, 65)
         dist_val = int(round(float(current_settings.get("cluster_distance", 0.45)) * 100))
@@ -3944,11 +4310,13 @@ class SettingsDialog(QDialog):
             lambda v: self.dist_val_lbl.setText(f"{v / 100.0:.2f}")
         )
         dist_row.addWidget(self.dist_slider, 1)
+        dist_row.addWidget(_dir_lbl("Looser"))
         dist_row.addWidget(self.dist_val_lbl)
         ai_form.addRow("Unnamed cluster distance:", dist_row)
 
         # Minimum face detection confidence
         det_row = QHBoxLayout()
+        det_row.addWidget(_dir_lbl("More Faces"))
         self.det_slider = QSlider(Qt.Orientation.Horizontal)
         self.det_slider.setRange(30, 90)
         det_val = int(round(float(current_settings.get("min_det_score", 0.50)) * 100))
@@ -3960,6 +4328,7 @@ class SettingsDialog(QDialog):
             lambda v: self.det_val_lbl.setText(f"{v / 100.0:.2f}")
         )
         det_row.addWidget(self.det_slider, 1)
+        det_row.addWidget(_dir_lbl("Clearer Only"))
         det_row.addWidget(self.det_val_lbl)
         ai_form.addRow("Min face detection score:", det_row)
 
@@ -4075,3 +4444,69 @@ class SettingsDialog(QDialog):
             "auto_advance_face": self.chk_auto_advance.isChecked(),
             "show_boxes_default": self.chk_show_boxes.isChecked(),
         }
+
+
+class SaveErrorReportDialog(QDialog):
+    """Scrollable report showing grouped error reasons and exact per-file ExifTool errors."""
+
+    def __init__(
+        self,
+        succeeded_count: int,
+        failed_items: Sequence[Tuple[str, str]],
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Metadata Save Errors")
+        self.resize(820, 560)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        hdr = QLabel(
+            f"Updated <b>{succeeded_count:,}</b> photo(s), "
+            f"but <span style='color:#F87171;'><b>{len(failed_items):,}</b> failed</span>:"
+        )
+        hdr.setStyleSheet("font-size: 14px;")
+        layout.addWidget(hdr)
+
+        # Group counts by first line of error message
+        reason_counts: Dict[str, int] = {}
+        for _, err in failed_items:
+            first_line = (err.strip().splitlines()[0] if err.strip() else "Unknown error")[:120]
+            reason_counts[first_line] = reason_counts.get(first_line, 0) + 1
+
+        summary_lines = [
+            f"  • {cnt:,} × {reason}"
+            for reason, cnt in sorted(reason_counts.items(), key=lambda kv: -kv[1])[:10]
+        ]
+        summary_lbl = QLabel("<b>Summary by Error Reason:</b><br>" + "<br>".join(summary_lines))
+        summary_lbl.setWordWrap(True)
+        summary_lbl.setStyleSheet(
+            "background-color: #1D212B; border: 1px solid #2E3444; border-radius: 6px; "
+            "padding: 8px 10px; color: #DCE3F2; font-size: 12px;"
+        )
+        layout.addWidget(summary_lbl)
+
+        detail_lines = [f"{path}\n    -> {err.strip()}" for path, err in failed_items]
+        self._report_text = "\n".join(detail_lines)
+
+        text_box = QPlainTextEdit()
+        text_box.setReadOnly(True)
+        text_box.setPlainText(self._report_text)
+        text_box.setStyleSheet(
+            "QPlainTextEdit { background-color: #13161D; color: #D5DCEB; "
+            "font-family: Consolas, monospace; font-size: 12px; border: 1px solid #2B303D; border-radius: 6px; }"
+        )
+        layout.addWidget(text_box, 1)
+
+        btn_row = QHBoxLayout()
+        btn_copy = QPushButton("Copy Full Report")
+        btn_copy.clicked.connect(lambda: QApplication.clipboard().setText(self._report_text))
+        btn_row.addWidget(btn_copy)
+        btn_row.addStretch(1)
+        btn_ok = QPushButton("Close")
+        btn_ok.setProperty("accent", "primary")
+        btn_ok.clicked.connect(self.accept)
+        btn_row.addWidget(btn_ok)
+        layout.addLayout(btn_row)

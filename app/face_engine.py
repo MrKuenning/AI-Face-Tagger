@@ -658,14 +658,17 @@ class SuggestionEngine:
             m = sims.shape[0]
             max_sim = float(np.max(sims))
             if m == 1:
-                top_k_avg = max_sim
+                hybrid = max_sim
+            elif m >= 5:
+                # Outlier-resistant scoring for well-known people: require agreement
+                # across top-5 faces so one blurry/side-profile photo cannot dominate.
+                top5_vals = np.partition(sims, m - 5)[-5:]
+                hybrid = float(0.30 * max_sim + 0.70 * float(np.mean(top5_vals)))
             elif m <= self.top_k:
-                top_k_avg = float(np.mean(sims))
+                hybrid = float(self.max_weight * max_sim + self.topk_weight * float(np.mean(sims)))
             else:
                 top_k_vals = np.partition(sims, m - self.top_k)[-self.top_k :]
-                top_k_avg = float(np.mean(top_k_vals))
-
-            hybrid = float(self.max_weight * max_sim + self.topk_weight * top_k_avg)
+                hybrid = float(self.max_weight * max_sim + self.topk_weight * float(np.mean(top_k_vals)))
             scored.append((person_id, max(0.0, hybrid)))
 
         scored.sort(key=lambda t: t[1], reverse=True)
@@ -704,28 +707,38 @@ class SuggestionEngine:
             if idx is not None:
                 rejected_by_person.setdefault(pid, []).append(idx)
 
+        # Process candidates in row batches so huge libraries (100k+ faces)
+        # never allocate multi-GB similarity matrices.
+        batch_size = 2048
         for person_id, conf_mat in confirmed_by_person.items():
             if conf_mat.size == 0:
                 continue
             p_norms = np.linalg.norm(conf_mat, axis=1, keepdims=True)
             p_norms = np.where(p_norms > 1e-12, p_norms, 1.0)
             C = (conf_mat / p_norms).astype(np.float32, copy=False)
+            C_T = C.T
+            m = C.shape[0]
 
-            # Similarity matrix: (n_candidates, n_confirmed_for_person)
-            sim_matrix = U @ C.T
-            m = sim_matrix.shape[1]
-            max_sim = np.max(sim_matrix, axis=1)
-
-            if m == 1:
-                top_k_avg = max_sim
-            elif m <= self.top_k:
-                top_k_avg = np.mean(sim_matrix, axis=1)
-            else:
-                # Partition is O(m) instead of O(m log m) sort
-                top_k_vals = np.partition(sim_matrix, m - self.top_k, axis=1)[:, -self.top_k :]
-                top_k_avg = np.mean(top_k_vals, axis=1)
-
-            hybrid = (self.max_weight * max_sim + self.topk_weight * top_k_avg).astype(np.float32)
+            hybrid = np.empty(n_candidates, dtype=np.float32)
+            for start in range(0, n_candidates, batch_size):
+                end = min(n_candidates, start + batch_size)
+                sim_batch = U[start:end] @ C_T
+                max_sim = np.max(sim_batch, axis=1)
+                if m == 1:
+                    hybrid[start:end] = max_sim
+                elif m >= 5:
+                    # Outlier-resistant scoring for well-known people (top-5 consensus)
+                    top5_vals = np.partition(sim_batch, m - 5, axis=1)[:, -5:]
+                    hybrid[start:end] = 0.30 * max_sim + 0.70 * np.mean(top5_vals, axis=1)
+                elif m <= self.top_k:
+                    hybrid[start:end] = self.max_weight * max_sim + self.topk_weight * np.mean(
+                        sim_batch, axis=1
+                    )
+                else:
+                    top_k_vals = np.partition(sim_batch, m - self.top_k, axis=1)[:, -self.top_k :]
+                    hybrid[start:end] = self.max_weight * max_sim + self.topk_weight * np.mean(
+                        top_k_vals, axis=1
+                    )
 
             # Exclude explicitly rejected faces for this person
             rej_indices = rejected_by_person.get(person_id)

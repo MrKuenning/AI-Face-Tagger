@@ -439,7 +439,7 @@ def read_existing_metadata_batch(
                     tf.write("-charset\n")
                     tf.write("filename=utf8\n")
                     tf.write("-XMP-mwg-rs:RegionInfo\n")
-                    tf.write("-XMP-MP:RegionInfo\n")
+                    tf.write("-XMP-MP:RegionInfoMP\n")
                     tf.write("-XMP-dc:Subject\n")
                     tf.write("-IPTC:Keywords\n")
                     for p in chunk:
@@ -501,8 +501,11 @@ def read_existing_metadata_batch(
                             except (TypeError, ValueError):
                                 continue
 
-                    # 2) Parse Windows People tags (XMP-MP:RegionInfo)
-                    mp_info = entry.get("XMP-MP:RegionInfo")
+                    # 2) Parse Windows People tags (XMP-MP:RegionInfoMP / XMP-MP:RegionInfo)
+                    mp_info = (
+                        entry.get("XMP-MP:RegionInfoMP")
+                        or entry.get("XMP-MP:RegionInfo")
+                    )
                     mp_regions, mp_names = parse_microsoft_mp_regions(mp_info)
                     region_names.extend(mp_names)
                     for mr in mp_regions:
@@ -625,7 +628,7 @@ def build_microsoft_mp_region_info_arg(
         if f.status == "confirmed" and f.person_name and photo.width > 0 and photo.height > 0
     ]
     if not valid_faces:
-        return "-XMP-MP:RegionInfo="
+        return "-XMP-MP:RegionInfoMP="
 
     region_items: List[str] = []
     w_img = float(photo.width)
@@ -649,7 +652,7 @@ def build_microsoft_mp_region_info_arg(
         )
 
     regions_str = ",".join(region_items)
-    return f"-XMP-MP:RegionInfo={{Regions=[{regions_str}]}}"
+    return f"-XMP-MP:RegionInfoMP={{Regions=[{regions_str}]}}"
 
 
 def compute_merged_keywords(
@@ -707,6 +710,7 @@ def build_photo_exiftool_args(
         )
     )
     args: List[str] = [
+        "-m",
         "-charset",
         "filename=utf8",
         "-charset",
@@ -778,6 +782,13 @@ def write_metadata_batch(
                 continue
             try:
                 st = os.stat(p)
+                # Remove any stale leftover *_exiftool_tmp from an earlier interrupted run
+                tmp_path = p + "_exiftool_tmp"
+                if os.path.isfile(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
                 orig_times[p] = (st.st_atime_ns, st.st_mtime_ns)
                 valid_chunk.append(task)
             except OSError as exc:
@@ -816,14 +827,16 @@ def write_metadata_batch(
                 tf.write("-stay_open\n")
                 tf.write("False\n")
 
+            run_kw = _subprocess_kwargs()
+            run_kw["stderr"] = subprocess.STDOUT
             proc = subprocess.run(
                 [exe, "-stay_open", "True", "-@", argfile_path],
-                **_subprocess_kwargs(),
+                **run_kw,
             )
 
-            # Parse per-command outputs separated by "{ready}"
+            # Parse per-command outputs (stdout + stderr merged) separated by "{ready}"
             stdout_blocks = proc.stdout.split("{ready}")
-            stderr_text = proc.stderr.strip()
+            stderr_text = ""
 
             for idx, task in enumerate(valid_chunk):
                 p = task.photo.path
@@ -994,6 +1007,12 @@ def strip_person_keywords_batch(
         for pid, ppath, remaining in to_write:
             try:
                 st = os.stat(ppath)
+                tmp_path = ppath + "_exiftool_tmp"
+                if os.path.isfile(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
                 orig_times[ppath] = (st.st_atime_ns, st.st_mtime_ns)
                 valid_write.append((pid, ppath, remaining))
             except OSError as exc:
@@ -1020,6 +1039,7 @@ def strip_person_keywords_batch(
             ) as tf:
                 argfile_path = tf.name
                 for _, ppath, remaining in valid_write:
+                    tf.write("-m\n")
                     tf.write("-charset\n")
                     tf.write("filename=utf8\n")
                     tf.write("-charset\n")
@@ -1036,12 +1056,14 @@ def strip_person_keywords_batch(
                 tf.write("-stay_open\n")
                 tf.write("False\n")
 
+            run_kw = _subprocess_kwargs()
+            run_kw["stderr"] = subprocess.STDOUT
             proc = subprocess.run(
                 [exe, "-stay_open", "True", "-@", argfile_path],
-                **_subprocess_kwargs(),
+                **run_kw,
             )
             stdout_blocks = proc.stdout.split("{ready}")
-            stderr_text = proc.stderr.strip()
+            stderr_text = ""
 
             for idx, (pid, ppath, remaining) in enumerate(valid_write):
                 block = stdout_blocks[idx] if idx < len(stdout_blocks) else ""
