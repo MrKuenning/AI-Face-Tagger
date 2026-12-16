@@ -2,25 +2,30 @@
 setlocal
 cd /d "%~dp0"
 
-if exist ".venv\Scripts\python.exe" (
-    set "PYTHON_EXE=.venv\Scripts\python.exe"
+:: Optional debug flag: pass --console to keep a terminal window attached
+if /i "%~1"=="--console" (
+    shift
+    if exist ".venv\Scripts\python.exe" (
+        ".venv\Scripts\python.exe" app\main.py %*
+    ) else (
+        python app\main.py %*
+    )
+    if errorlevel 1 pause
+    endlocal
+    exit /b %errorlevel%
+)
+
+if exist ".venv\Scripts\pythonw.exe" (
+    set "PYTHONW_EXE=.venv\Scripts\pythonw.exe"
 ) else (
-    where python >nul 2>nul
+    where pythonw >nul 2>nul
     if errorlevel 1 (
-        echo [ERROR] Python not found. Please run install.bat first.
+        echo [ERROR] Python not found. Please run "Install (Windows).bat" first.
         pause
         exit /b 1
     )
-    echo [NOTE] Virtual environment .venv not found; using system Python.
-    set "PYTHON_EXE=python"
+    set "PYTHONW_EXE=pythonw"
 )
 
-"%PYTHON_EXE%" app\main.py %*
-if errorlevel 1 (
-    echo.
-    echo [ERROR] Application exited with error code %errorlevel%.
-    echo If dependencies are missing, please run install.bat first.
-    pause
-)
-
+start "" "%PYTHONW_EXE%" app\main.py %*
 endlocal

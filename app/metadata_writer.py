@@ -37,6 +37,7 @@ class ExistingPhotoMetadata:
     regions: List[ExistingFaceRegion] = field(default_factory=list)
     keywords: List[str] = field(default_factory=list)
     people: List[str] = field(default_factory=list)
+    raw_keywords: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -230,21 +231,23 @@ def parse_xmp_xml_metadata(xmp_bytes: bytes) -> ExistingPhotoMetadata:
 
     region_names_low = {n.lower() for n in region_names}
     meta.people = list(dict.fromkeys(region_names))
-    seen_kw: set[str] = set()
+    seen_raw: set[str] = set()
     for kw in subjects:
         low = kw.lower()
-        if low not in region_names_low and low not in seen_kw:
-            seen_kw.add(low)
-            meta.keywords.append(kw)
+        if low not in seen_raw:
+            seen_raw.add(low)
+            meta.raw_keywords.append(kw)
+            if low not in region_names_low:
+                meta.keywords.append(kw)
     return meta
 
 
 def read_xmp_xml_from_file(photo_path: str) -> Optional[ExistingPhotoMetadata]:
     """Read embedded XMP packet directly from an image file without external tools."""
     try:
-        # Read up to 2 MB from start (covers JPEG/TIFF/PNG/WebP XMP headers)
+        # Read first 128 KB (covers 99.9% of JPEG/PNG/WebP XMP headers at 16x less disk I/O)
         with open(photo_path, "rb") as fh:
-            data = fh.read(2 * 1024 * 1024)
+            data = fh.read(128 * 1024)
         m = _XMP_PACKET_RE.search(data) or _RDF_PACKET_RE.search(data)
         if not m:
             return None
@@ -377,6 +380,8 @@ def read_existing_metadata_batch(
     photo_paths: Sequence[str],
     exiftool_path: Optional[str] = None,
     chunk_size: int = 150,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> Dict[str, ExistingPhotoMetadata]:
     """
     Read existing people tags and flat keywords from photos in chunks:
@@ -386,24 +391,37 @@ def read_existing_metadata_batch(
     - Flat keywords (XMP-dc:Subject, IPTC:Keywords)
     """
     results: Dict[str, ExistingPhotoMetadata] = {}
-    if not photo_paths:
+    total = len(photo_paths)
+    if total == 0:
         return results
 
     # 1) Always run pure-Python XMP reader + .picasa.ini reader (works even without ExifTool)
     picasa_ini_map = read_picasa_ini_regions(photo_paths)
-    for p in photo_paths:
+    for idx, p in enumerate(photo_paths):
+        if cancel_check and cancel_check():
+            return results
         norm_p = os.path.normpath(os.path.abspath(p))
         xmp_meta = read_xmp_xml_from_file(norm_p)
-        if xmp_meta is not None and (xmp_meta.regions or xmp_meta.keywords or xmp_meta.people):
+        if xmp_meta is not None and (
+            xmp_meta.regions or xmp_meta.keywords or xmp_meta.people or xmp_meta.raw_keywords
+        ):
             results[norm_p] = xmp_meta
 
     exe = find_exiftool(exiftool_path)
     if exe:
-        for start in range(0, len(photo_paths), chunk_size):
+        for start in range(0, total, chunk_size):
+            if cancel_check and cancel_check():
+                return results
             chunk = [
                 os.path.normpath(os.path.abspath(p))
                 for p in photo_paths[start : start + chunk_size]
             ]
+            if progress_cb:
+                progress_cb(
+                    start,
+                    total,
+                    f"Reading metadata ({start + 1}-{min(total, start + len(chunk))} of {total})...",
+                )
             argfile_path = None
             try:
                 with tempfile.NamedTemporaryFile(
@@ -413,6 +431,7 @@ def read_existing_metadata_batch(
                     delete=False,
                 ) as tf:
                     argfile_path = tf.name
+                    tf.write("-fast2\n")
                     tf.write("-j\n")
                     tf.write("-n\n")
                     tf.write("-G1\n")
@@ -420,7 +439,7 @@ def read_existing_metadata_batch(
                     tf.write("-charset\n")
                     tf.write("filename=utf8\n")
                     tf.write("-XMP-mwg-rs:RegionInfo\n")
-                    tf.write("-XMP-MP:RegionInfo\n")
+                    tf.write("-XMP-MP:RegionInfoMP\n")
                     tf.write("-XMP-dc:Subject\n")
                     tf.write("-IPTC:Keywords\n")
                     for p in chunk:
@@ -482,8 +501,11 @@ def read_existing_metadata_batch(
                             except (TypeError, ValueError):
                                 continue
 
-                    # 2) Parse Windows People tags (XMP-MP:RegionInfo)
-                    mp_info = entry.get("XMP-MP:RegionInfo")
+                    # 2) Parse Windows People tags (XMP-MP:RegionInfoMP / XMP-MP:RegionInfo)
+                    mp_info = (
+                        entry.get("XMP-MP:RegionInfoMP")
+                        or entry.get("XMP-MP:RegionInfo")
+                    )
                     mp_regions, mp_names = parse_microsoft_mp_regions(mp_info)
                     region_names.extend(mp_names)
                     for mr in mp_regions:
@@ -496,7 +518,8 @@ def read_existing_metadata_batch(
                     seen_lower: set[str] = set()
                     merged_kw: List[str] = []
                     raw_kw = (
-                        list(meta.keywords)
+                        list(meta.raw_keywords)
+                        + list(meta.keywords)
                         + _ensure_list(entry.get("XMP-dc:Subject") or entry.get("Subject"))
                         + _ensure_list(entry.get("IPTC:Keywords") or entry.get("Keywords"))
                     )
@@ -506,13 +529,14 @@ def read_existing_metadata_batch(
                             seen_lower.add(low)
                             merged_kw.append(kw)
 
-                    # Separate non-person keywords from existing region person names
+                    # Keep full raw_keywords for cleanup tools, and non-person keywords for merging
                     region_names_lower = {n.lower() for n in region_names}
                     meta.people = list(dict.fromkeys(region_names))
+                    meta.raw_keywords = merged_kw
                     meta.keywords = [
                         kw for kw in merged_kw if kw.lower() not in region_names_lower
                     ]
-                    if meta.regions or meta.keywords or meta.people:
+                    if meta.regions or meta.keywords or meta.people or meta.raw_keywords:
                         results[norm_src] = meta
             except Exception as exc:
                 logger.warning("Failed to read existing metadata chunk via ExifTool: %s", exc)
@@ -604,7 +628,7 @@ def build_microsoft_mp_region_info_arg(
         if f.status == "confirmed" and f.person_name and photo.width > 0 and photo.height > 0
     ]
     if not valid_faces:
-        return "-XMP-MP:RegionInfo="
+        return "-XMP-MP:RegionInfoMP="
 
     region_items: List[str] = []
     w_img = float(photo.width)
@@ -628,7 +652,7 @@ def build_microsoft_mp_region_info_arg(
         )
 
     regions_str = ",".join(region_items)
-    return f"-XMP-MP:RegionInfo={{Regions=[{regions_str}]}}"
+    return f"-XMP-MP:RegionInfoMP={{Regions=[{regions_str}]}}"
 
 
 def compute_merged_keywords(
@@ -670,17 +694,64 @@ def compute_merged_keywords(
     return merged
 
 
+def build_photo_exiftool_args(
+    task: PhotoWriteTask,
+    write_mwg_regions: bool = True,
+    write_mp_regions: bool = True,
+    write_keywords: bool = True,
+) -> List[str]:
+    """Build the ExifTool argument lines for a single photo."""
+    photo = task.photo
+    confirmed_people = list(
+        dict.fromkeys(
+            f.person_name.strip()
+            for f in task.confirmed_faces
+            if f.status == "confirmed" and f.person_name
+        )
+    )
+    args: List[str] = [
+        "-m",
+        "-charset",
+        "filename=utf8",
+        "-charset",
+        "iptc=utf8",
+        "-overwrite_original",
+        "-FileModifyDate<FileModifyDate",
+    ]
+    if write_mwg_regions:
+        args.append(build_mwg_region_info_arg(photo, task.confirmed_faces))
+    if write_mp_regions:
+        args.append(build_microsoft_mp_region_info_arg(photo, task.confirmed_faces))
+    if write_keywords:
+        merged_keywords = compute_merged_keywords(
+            photo.existing_keywords,
+            photo.existing_people,
+            confirmed_people,
+        )
+        args.append("-XMP-dc:Subject=")
+        args.append("-IPTC:Keywords=")
+        for kw in merged_keywords:
+            args.append(f"-XMP-dc:Subject+={kw}")
+            args.append(f"-IPTC:Keywords+={kw}")
+    args.append(photo.path)
+    args.append("-execute")
+    return args
+
+
 def write_metadata_batch(
     tasks: Sequence[PhotoWriteTask],
     exiftool_path: Optional[str] = None,
     chunk_size: int = 150,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    write_mwg_regions: bool = True,
+    write_mp_regions: bool = True,
+    write_keywords: bool = True,
 ) -> BatchWriteResult:
     """
-    Write MWG Face Regions and flat keywords to dirty photos in chunks of ~150
-    using ExifTool (-stay_open True -@ argfile), strictly preserving original
-    filesystem modification timestamps.
+    Write MWG Face Regions, Windows People (XMP-MP) Regions, and/or flat keywords
+    to dirty photos in chunks of ~150 using ExifTool (-stay_open True -@ argfile),
+    strictly preserving original filesystem modification timestamps.
     """
     result = BatchWriteResult()
     total = len(tasks)
@@ -711,6 +782,13 @@ def write_metadata_batch(
                 continue
             try:
                 st = os.stat(p)
+                # Remove any stale leftover *_exiftool_tmp from an earlier interrupted run
+                tmp_path = p + "_exiftool_tmp"
+                if os.path.isfile(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
                 orig_times[p] = (st.st_atime_ns, st.st_mtime_ns)
                 valid_chunk.append(task)
             except OSError as exc:
@@ -739,46 +817,26 @@ def write_metadata_batch(
             ) as tf:
                 argfile_path = tf.name
                 for task in valid_chunk:
-                    photo = task.photo
-                    confirmed_people = list(
-                        dict.fromkeys(
-                            f.person_name.strip()
-                            for f in task.confirmed_faces
-                            if f.status == "confirmed" and f.person_name
-                        )
-                    )
-                    merged_keywords = compute_merged_keywords(
-                        photo.existing_keywords,
-                        photo.existing_people,
-                        confirmed_people,
-                    )
-
-                    tf.write("-charset\n")
-                    tf.write("filename=utf8\n")
-                    tf.write("-charset\n")
-                    tf.write("iptc=utf8\n")
-                    tf.write("-overwrite_original\n")
-                    tf.write("-FileModifyDate<FileModifyDate\n")
-                    tf.write(build_mwg_region_info_arg(photo, task.confirmed_faces) + "\n")
-                    tf.write(build_microsoft_mp_region_info_arg(photo, task.confirmed_faces) + "\n")
-                    tf.write("-XMP-dc:Subject=\n")
-                    tf.write("-IPTC:Keywords=\n")
-                    for kw in merged_keywords:
-                        tf.write(f"-XMP-dc:Subject+={kw}\n")
-                        tf.write(f"-IPTC:Keywords+={kw}\n")
-                    tf.write(f"{photo.path}\n")
-                    tf.write("-execute\n")
+                    for line in build_photo_exiftool_args(
+                        task,
+                        write_mwg_regions=write_mwg_regions,
+                        write_mp_regions=write_mp_regions,
+                        write_keywords=write_keywords,
+                    ):
+                        tf.write(f"{line}\n")
                 tf.write("-stay_open\n")
                 tf.write("False\n")
 
+            run_kw = _subprocess_kwargs()
+            run_kw["stderr"] = subprocess.STDOUT
             proc = subprocess.run(
                 [exe, "-stay_open", "True", "-@", argfile_path],
-                **_subprocess_kwargs(),
+                **run_kw,
             )
 
-            # Parse per-command outputs separated by "{ready}"
+            # Parse per-command outputs (stdout + stderr merged) separated by "{ready}"
             stdout_blocks = proc.stdout.split("{ready}")
-            stderr_text = proc.stderr.strip()
+            stderr_text = ""
 
             for idx, task in enumerate(valid_chunk):
                 p = task.photo.path
@@ -825,5 +883,221 @@ def write_metadata_batch(
 
         if progress_cb:
             progress_cb(processed, total, f"Saved metadata for {processed}/{total} photos...")
+
+    return result
+
+
+@dataclass
+class KeywordCleanupResult:
+    cleaned: List[Tuple[int, int, float, List[str]]] = field(default_factory=list)
+    skipped: int = 0
+    failed: List[Tuple[str, str]] = field(default_factory=list)
+
+
+def filter_out_person_keywords(
+    existing_keywords: Sequence[str],
+    person_names: Sequence[str],
+) -> Tuple[List[str], bool]:
+    """
+    Remove any keywords matching person_names (case-insensitive) while preserving
+    order and all non-person keywords. Returns (remaining_keywords, changed).
+    """
+    remove_lower = {p.strip().lower() for p in person_names if p and p.strip()}
+    remaining: List[str] = []
+    seen: set[str] = set()
+    changed = False
+    for kw in existing_keywords:
+        clean = kw.strip()
+        if not clean:
+            continue
+        low = clean.lower()
+        if low in remove_lower:
+            changed = True
+            continue
+        if low not in seen:
+            seen.add(low)
+            remaining.append(clean)
+    return remaining, changed
+
+
+def strip_person_keywords_batch(
+    photo_entries: Sequence[Tuple[int, str, Sequence[str]]],
+    exiftool_path: Optional[str] = None,
+    chunk_size: int = 150,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+) -> KeywordCleanupResult:
+    """
+    Safely strip person names from XMP-dc:Subject and IPTC:Keywords across
+    the given photos without touching face regions, non-person keywords, or
+    original file modification timestamps.
+
+    Each item in photo_entries is (photo_id, photo_path, known_person_names_for_photo).
+    Reads each photo's current keywords and face regions fresh from disk before modifying.
+    """
+    result = KeywordCleanupResult()
+    total = len(photo_entries)
+    if total == 0:
+        return result
+
+    exe = find_exiftool(exiftool_path)
+    if not exe:
+        raise FileNotFoundError(
+            "ExifTool executable was not found. Please install ExifTool and add it "
+            "to your system PATH (see README.md for instructions)."
+        )
+
+    processed = 0
+    for start in range(0, total, chunk_size):
+        if cancel_check and cancel_check():
+            break
+
+        chunk = photo_entries[start : start + chunk_size]
+        existing_entries: List[Tuple[int, str, Sequence[str]]] = []
+        for pid, ppath, pnames in chunk:
+            if not os.path.isfile(ppath):
+                result.skipped += 1
+                processed += 1
+                continue
+            existing_entries.append((pid, ppath, pnames))
+
+        if not existing_entries:
+            if progress_cb:
+                progress_cb(processed, total, f"Checked {processed}/{total} photos...")
+            continue
+
+        if progress_cb:
+            progress_cb(
+                processed,
+                total,
+                f"Inspecting keywords ({start + 1}-{min(total, start + len(chunk))} of {total})...",
+            )
+
+        fresh_meta = read_existing_metadata_batch(
+            [p for _, p, _ in existing_entries],
+            exiftool_path=exe,
+            chunk_size=chunk_size,
+        )
+
+        to_write: List[Tuple[int, str, List[str]]] = []
+        for pid, ppath, db_names in existing_entries:
+            norm_p = os.path.normpath(os.path.abspath(ppath))
+            meta = fresh_meta.get(norm_p)
+            if meta is None or not meta.raw_keywords:
+                result.skipped += 1
+                processed += 1
+                continue
+
+            names_to_strip = list(db_names) + list(meta.people) + [r.name for r in meta.regions]
+            remaining, changed = filter_out_person_keywords(meta.raw_keywords, names_to_strip)
+            if not changed:
+                result.skipped += 1
+                processed += 1
+                continue
+
+            to_write.append((pid, ppath, remaining))
+
+        if not to_write:
+            if progress_cb:
+                progress_cb(processed, total, f"Checked {processed}/{total} photos...")
+            continue
+
+        orig_times: Dict[str, Tuple[int, int]] = {}
+        valid_write: List[Tuple[int, str, List[str]]] = []
+        for pid, ppath, remaining in to_write:
+            try:
+                st = os.stat(ppath)
+                tmp_path = ppath + "_exiftool_tmp"
+                if os.path.isfile(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                orig_times[ppath] = (st.st_atime_ns, st.st_mtime_ns)
+                valid_write.append((pid, ppath, remaining))
+            except OSError as exc:
+                result.failed.append((ppath, f"Cannot stat file: {exc}"))
+                processed += 1
+
+        if not valid_write:
+            continue
+
+        if progress_cb:
+            progress_cb(
+                processed,
+                total,
+                f"Cleaning person keywords from {len(valid_write)} photo(s)...",
+            )
+
+        argfile_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                suffix=".args",
+                delete=False,
+            ) as tf:
+                argfile_path = tf.name
+                for _, ppath, remaining in valid_write:
+                    tf.write("-m\n")
+                    tf.write("-charset\n")
+                    tf.write("filename=utf8\n")
+                    tf.write("-charset\n")
+                    tf.write("iptc=utf8\n")
+                    tf.write("-overwrite_original\n")
+                    tf.write("-FileModifyDate<FileModifyDate\n")
+                    tf.write("-XMP-dc:Subject=\n")
+                    tf.write("-IPTC:Keywords=\n")
+                    for kw in remaining:
+                        tf.write(f"-XMP-dc:Subject+={kw}\n")
+                        tf.write(f"-IPTC:Keywords+={kw}\n")
+                    tf.write(f"{ppath}\n")
+                    tf.write("-execute\n")
+                tf.write("-stay_open\n")
+                tf.write("False\n")
+
+            run_kw = _subprocess_kwargs()
+            run_kw["stderr"] = subprocess.STDOUT
+            proc = subprocess.run(
+                [exe, "-stay_open", "True", "-@", argfile_path],
+                **run_kw,
+            )
+            stdout_blocks = proc.stdout.split("{ready}")
+            stderr_text = ""
+
+            for idx, (pid, ppath, remaining) in enumerate(valid_write):
+                block = stdout_blocks[idx] if idx < len(stdout_blocks) else ""
+                atime_ns, mtime_ns = orig_times[ppath]
+                try:
+                    cur_st = os.stat(ppath)
+                    if cur_st.st_mtime_ns != mtime_ns:
+                        os.utime(ppath, ns=(atime_ns, mtime_ns))
+                        cur_st = os.stat(ppath)
+                    new_size = cur_st.st_size
+                    new_mtime = cur_st.st_mtime
+                except OSError as exc:
+                    result.failed.append((ppath, f"Timestamp verification failed: {exc}"))
+                    processed += 1
+                    continue
+
+                if "1 image files updated" in block or "1 image files unchanged" in block:
+                    result.cleaned.append((pid, new_size, new_mtime, remaining))
+                else:
+                    err_detail = block.strip() or stderr_text or "ExifTool reported an error"
+                    result.failed.append((ppath, err_detail))
+                processed += 1
+        except Exception as exc:
+            for _, ppath, _ in valid_write:
+                result.failed.append((ppath, str(exc)))
+                processed += 1
+        finally:
+            if argfile_path and os.path.exists(argfile_path):
+                try:
+                    os.remove(argfile_path)
+                except OSError:
+                    pass
+
+        if progress_cb:
+            progress_cb(processed, total, f"Processed {processed}/{total} photos...")
 
     return result

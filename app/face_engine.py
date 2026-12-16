@@ -79,6 +79,51 @@ def load_image_bgr_with_exif(photo_path: str | Path) -> Tuple[np.ndarray, int, i
     return bgr, w, h
 
 
+def load_image_for_detection(
+    photo_path: str | Path,
+    max_dim: int = 1600,
+) -> Tuple[np.ndarray, int, int, float, float]:
+    """
+    Fast EXIF-aware image loader for face detection.
+    Uses libjpeg DCT draft() decoding on large JPEGs and downscales huge images
+    to <= max_dim on the long edge (InsightFace buffalo_l resizes to 640x640
+    internally), while returning the exact original (orig_w, orig_h) and
+    (scale_x, scale_y) factors so stored face bounding boxes stay pixel-accurate.
+
+    Returns (bgr_small, orig_w, orig_h, scale_x, scale_y).
+    """
+    with Image.open(photo_path) as img:
+        raw_w, raw_h = img.size
+        try:
+            exif = img.getexif()
+            orient = int(exif.get(274, 1)) if exif else 1
+        except Exception:
+            orient = 1
+        if orient in (5, 6, 7, 8):
+            orig_w, orig_h = raw_h, raw_w
+        else:
+            orig_w, orig_h = raw_w, raw_h
+
+        if max(raw_w, raw_h) > max_dim:
+            try:
+                img.draft("RGB", (max_dim, max_dim))
+            except Exception:
+                pass
+
+        img = ImageOps.exif_transpose(img)
+        if img.mode != "RGB":
+            img = img.convert("RGB")
+        if max(img.size) > max_dim:
+            img.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+        rgb = np.asarray(img, dtype=np.uint8)
+
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    dec_h, dec_w = bgr.shape[:2]
+    scale_x = float(orig_w) / float(max(1, dec_w))
+    scale_y = float(orig_h) / float(max(1, dec_h))
+    return bgr, orig_w, orig_h, scale_x, scale_y
+
+
 def make_face_thumbnail_key(photo_path: str, face_index: int) -> str:
     """Return a stable thumbs.db key for a face crop."""
     path_hash = hashlib.sha1(photo_path.encode("utf-8", errors="ignore")).hexdigest()[:16]
@@ -613,14 +658,17 @@ class SuggestionEngine:
             m = sims.shape[0]
             max_sim = float(np.max(sims))
             if m == 1:
-                top_k_avg = max_sim
+                hybrid = max_sim
+            elif m >= 5:
+                # Outlier-resistant scoring for well-known people: require agreement
+                # across top-5 faces so one blurry/side-profile photo cannot dominate.
+                top5_vals = np.partition(sims, m - 5)[-5:]
+                hybrid = float(0.30 * max_sim + 0.70 * float(np.mean(top5_vals)))
             elif m <= self.top_k:
-                top_k_avg = float(np.mean(sims))
+                hybrid = float(self.max_weight * max_sim + self.topk_weight * float(np.mean(sims)))
             else:
                 top_k_vals = np.partition(sims, m - self.top_k)[-self.top_k :]
-                top_k_avg = float(np.mean(top_k_vals))
-
-            hybrid = float(self.max_weight * max_sim + self.topk_weight * top_k_avg)
+                hybrid = float(self.max_weight * max_sim + self.topk_weight * float(np.mean(top_k_vals)))
             scored.append((person_id, max(0.0, hybrid)))
 
         scored.sort(key=lambda t: t[1], reverse=True)
@@ -659,28 +707,38 @@ class SuggestionEngine:
             if idx is not None:
                 rejected_by_person.setdefault(pid, []).append(idx)
 
+        # Process candidates in row batches so huge libraries (100k+ faces)
+        # never allocate multi-GB similarity matrices.
+        batch_size = 2048
         for person_id, conf_mat in confirmed_by_person.items():
             if conf_mat.size == 0:
                 continue
             p_norms = np.linalg.norm(conf_mat, axis=1, keepdims=True)
             p_norms = np.where(p_norms > 1e-12, p_norms, 1.0)
             C = (conf_mat / p_norms).astype(np.float32, copy=False)
+            C_T = C.T
+            m = C.shape[0]
 
-            # Similarity matrix: (n_candidates, n_confirmed_for_person)
-            sim_matrix = U @ C.T
-            m = sim_matrix.shape[1]
-            max_sim = np.max(sim_matrix, axis=1)
-
-            if m == 1:
-                top_k_avg = max_sim
-            elif m <= self.top_k:
-                top_k_avg = np.mean(sim_matrix, axis=1)
-            else:
-                # Partition is O(m) instead of O(m log m) sort
-                top_k_vals = np.partition(sim_matrix, m - self.top_k, axis=1)[:, -self.top_k :]
-                top_k_avg = np.mean(top_k_vals, axis=1)
-
-            hybrid = (self.max_weight * max_sim + self.topk_weight * top_k_avg).astype(np.float32)
+            hybrid = np.empty(n_candidates, dtype=np.float32)
+            for start in range(0, n_candidates, batch_size):
+                end = min(n_candidates, start + batch_size)
+                sim_batch = U[start:end] @ C_T
+                max_sim = np.max(sim_batch, axis=1)
+                if m == 1:
+                    hybrid[start:end] = max_sim
+                elif m >= 5:
+                    # Outlier-resistant scoring for well-known people (top-5 consensus)
+                    top5_vals = np.partition(sim_batch, m - 5, axis=1)[:, -5:]
+                    hybrid[start:end] = 0.30 * max_sim + 0.70 * np.mean(top5_vals, axis=1)
+                elif m <= self.top_k:
+                    hybrid[start:end] = self.max_weight * max_sim + self.topk_weight * np.mean(
+                        sim_batch, axis=1
+                    )
+                else:
+                    top_k_vals = np.partition(sim_batch, m - self.top_k, axis=1)[:, -self.top_k :]
+                    hybrid[start:end] = self.max_weight * max_sim + self.topk_weight * np.mean(
+                        top_k_vals, axis=1
+                    )
 
             # Exclude explicitly rejected faces for this person
             rej_indices = rejected_by_person.get(person_id)

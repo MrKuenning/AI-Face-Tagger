@@ -22,6 +22,13 @@ import numpy as np
 
 DEFAULT_EXCLUDE_PATTERNS = "@eaDir, .thumbnails, thumbnails, thumbs, .picasaoriginals, .cache"
 
+_SQL_CHUNK = 900
+
+
+def _chunked(seq: Sequence, size: int = _SQL_CHUNK):
+    for i in range(0, len(seq), size):
+        yield list(seq[i : i + size])
+
 
 def parse_exclude_patterns(raw: str) -> List[str]:
     """Parse comma- or newline-separated exclusion patterns."""
@@ -120,6 +127,7 @@ class FaceRecord:
     suggested_person_name: Optional[str]
     suggestion_score: float
     cluster_id: Optional[int]
+    exclude_from_training: bool = False
 
 
 class ThumbDatabase:
@@ -305,6 +313,7 @@ class FaceDatabase:
                     suggested_person_id INTEGER NULL,
                     suggestion_score REAL NOT NULL DEFAULT 0.0,
                     cluster_id INTEGER NULL,
+                    exclude_from_training INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     FOREIGN KEY (photo_id) REFERENCES photos(id) ON DELETE CASCADE,
                     FOREIGN KEY (person_id) REFERENCES people(id) ON DELETE SET NULL,
@@ -342,6 +351,14 @@ class FaceDatabase:
             }
             if "avatar_thumb_key" not in cols:
                 conn.execute("ALTER TABLE people ADD COLUMN avatar_thumb_key TEXT NULL")
+            face_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(faces)").fetchall()
+            }
+            if "exclude_from_training" not in face_cols:
+                conn.execute(
+                    "ALTER TABLE faces ADD COLUMN exclude_from_training INTEGER NOT NULL DEFAULT 0"
+                )
 
     # ------------------------------------------------------------------
     # Embedding serialization helpers
@@ -441,17 +458,22 @@ class FaceDatabase:
 
                         # Archive confirmed face embeddings so removed folders' learned
                         # people remain recognizable on future folders/photos!
-                        conf_rows = conn.execute(
-                            f"""
-                            SELECT f.person_id, f.embedding, f.thumbnail_path, p.path AS photo_path
-                            FROM faces f
-                            JOIN photos p ON p.id = f.photo_id
-                            WHERE f.photo_id IN ({placeholders})
-                              AND f.status = 'confirmed'
-                              AND f.person_id IS NOT NULL
-                            """,
-                            to_delete_ids,
-                        ).fetchall()
+                        conf_rows = []
+                        for id_chunk in _chunked(to_delete_ids):
+                            placeholders = ",".join("?" for _ in id_chunk)
+                            conf_rows.extend(
+                                conn.execute(
+                                    f"""
+                                    SELECT f.person_id, f.embedding, f.thumbnail_path, p.path AS photo_path
+                                    FROM faces f
+                                    JOIN photos p ON p.id = f.photo_id
+                                    WHERE f.photo_id IN ({placeholders})
+                                      AND f.status = 'confirmed'
+                                      AND f.person_id IS NOT NULL
+                                    """,
+                                    id_chunk,
+                                ).fetchall()
+                            )
                         if conf_rows:
                             conn.executemany(
                                 """
@@ -496,27 +518,30 @@ class FaceDatabase:
                                 if avatars_to_save:
                                     thumb_db.put_many(avatars_to_save)
 
-                        # Collect thumbnail files to clean up after commit
-                        t_rows = conn.execute(
-                            f"SELECT thumbnail_path FROM faces WHERE photo_id IN ({placeholders})",
-                            to_delete_ids,
-                        ).fetchall()
-                        thumb_paths = [str(tr["thumbnail_path"]) for tr in t_rows if tr["thumbnail_path"]]
-
-                        # Clear cover_face_id on any people pointing to deleted faces
-                        conn.execute(
-                            f"""
-                            UPDATE people SET cover_face_id = NULL
-                            WHERE cover_face_id IN (
-                                SELECT id FROM faces WHERE photo_id IN ({placeholders})
+                        # Collect thumbnail files to clean up after commit, clear covers, delete photos
+                        thumb_paths = []
+                        for id_chunk in _chunked(to_delete_ids):
+                            placeholders = ",".join("?" for _ in id_chunk)
+                            t_rows = conn.execute(
+                                f"SELECT thumbnail_path FROM faces WHERE photo_id IN ({placeholders})",
+                                id_chunk,
+                            ).fetchall()
+                            thumb_paths.extend(
+                                str(tr["thumbnail_path"]) for tr in t_rows if tr["thumbnail_path"]
                             )
-                            """,
-                            to_delete_ids,
-                        )
-                        conn.execute(
-                            f"DELETE FROM photos WHERE id IN ({placeholders})",
-                            to_delete_ids,
-                        )
+                            conn.execute(
+                                f"""
+                                UPDATE people SET cover_face_id = NULL
+                                WHERE cover_face_id IN (
+                                    SELECT id FROM faces WHERE photo_id IN ({placeholders})
+                                )
+                                """,
+                                id_chunk,
+                            )
+                            conn.execute(
+                                f"DELETE FROM photos WHERE id IN ({placeholders})",
+                                id_chunk,
+                            )
                         removed_photos = len(to_delete_ids)
 
                 conn.execute("COMMIT")
@@ -583,48 +608,51 @@ class FaceDatabase:
 
             conn.execute("BEGIN")
             try:
-                placeholders = ",".join("?" for _ in missing_ids)
                 now = time.time()
-
-                conf_rows = conn.execute(
-                    f"""
-                    SELECT f.person_id, f.embedding, p.path AS photo_path
-                    FROM faces f
-                    JOIN photos p ON p.id = f.photo_id
-                    WHERE f.photo_id IN ({placeholders})
-                      AND f.status = 'confirmed'
-                      AND f.person_id IS NOT NULL
-                    """,
-                    missing_ids,
-                ).fetchall()
-                if conf_rows:
-                    conn.executemany(
-                        """
-                        INSERT INTO person_embeddings (person_id, source_photo_path, embedding, created_at)
-                        VALUES (?, ?, ?, ?)
+                thumb_paths = []
+                for id_chunk in _chunked(missing_ids):
+                    placeholders = ",".join("?" for _ in id_chunk)
+                    conf_rows = conn.execute(
+                        f"""
+                        SELECT f.person_id, f.embedding, p.path AS photo_path
+                        FROM faces f
+                        JOIN photos p ON p.id = f.photo_id
+                        WHERE f.photo_id IN ({placeholders})
+                          AND f.status = 'confirmed'
+                          AND f.person_id IS NOT NULL
                         """,
-                        [
-                            (int(r["person_id"]), str(r["photo_path"]), r["embedding"], now)
-                            for r in conf_rows
-                        ],
+                        id_chunk,
+                    ).fetchall()
+                    if conf_rows:
+                        conn.executemany(
+                            """
+                            INSERT INTO person_embeddings (person_id, source_photo_path, embedding, created_at)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            [
+                                (int(r["person_id"]), str(r["photo_path"]), r["embedding"], now)
+                                for r in conf_rows
+                            ],
+                        )
+
+                    t_rows = conn.execute(
+                        f"SELECT thumbnail_path FROM faces WHERE photo_id IN ({placeholders})",
+                        id_chunk,
+                    ).fetchall()
+                    thumb_paths.extend(
+                        str(tr["thumbnail_path"]) for tr in t_rows if tr["thumbnail_path"]
                     )
 
-                t_rows = conn.execute(
-                    f"SELECT thumbnail_path FROM faces WHERE photo_id IN ({placeholders})",
-                    missing_ids,
-                ).fetchall()
-                thumb_paths = [str(tr["thumbnail_path"]) for tr in t_rows if tr["thumbnail_path"]]
-
-                conn.execute(
-                    f"""
-                    UPDATE people SET cover_face_id = NULL
-                    WHERE cover_face_id IN (
-                        SELECT id FROM faces WHERE photo_id IN ({placeholders})
+                    conn.execute(
+                        f"""
+                        UPDATE people SET cover_face_id = NULL
+                        WHERE cover_face_id IN (
+                            SELECT id FROM faces WHERE photo_id IN ({placeholders})
+                        )
+                        """,
+                        id_chunk,
                     )
-                    """,
-                    missing_ids,
-                )
-                conn.execute(f"DELETE FROM photos WHERE id IN ({placeholders})", missing_ids)
+                    conn.execute(f"DELETE FROM photos WHERE id IN ({placeholders})", id_chunk)
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
@@ -674,46 +702,50 @@ class FaceDatabase:
 
             conn.execute("BEGIN")
             try:
-                placeholders = ",".join("?" for _ in excluded_ids)
                 now = time.time()
-                conf_rows = conn.execute(
-                    f"""
-                    SELECT f.person_id, f.embedding, p.path AS photo_path
-                    FROM faces f
-                    JOIN photos p ON p.id = f.photo_id
-                    WHERE f.photo_id IN ({placeholders})
-                      AND f.status = 'confirmed'
-                      AND f.person_id IS NOT NULL
-                      AND f.det_score > 0.0
-                    """,
-                    excluded_ids,
-                ).fetchall()
-                if conf_rows:
-                    conn.executemany(
-                        """
-                        INSERT INTO person_embeddings (person_id, source_photo_path, embedding, created_at)
-                        VALUES (?, ?, ?, ?)
+                thumb_paths = []
+                for id_chunk in _chunked(excluded_ids):
+                    placeholders = ",".join("?" for _ in id_chunk)
+                    conf_rows = conn.execute(
+                        f"""
+                        SELECT f.person_id, f.embedding, p.path AS photo_path
+                        FROM faces f
+                        JOIN photos p ON p.id = f.photo_id
+                        WHERE f.photo_id IN ({placeholders})
+                          AND f.status = 'confirmed'
+                          AND f.person_id IS NOT NULL
+                          AND f.det_score > 0.0
                         """,
-                        [
-                            (int(r["person_id"]), str(r["photo_path"]), r["embedding"], now)
-                            for r in conf_rows
-                        ],
+                        id_chunk,
+                    ).fetchall()
+                    if conf_rows:
+                        conn.executemany(
+                            """
+                            INSERT INTO person_embeddings (person_id, source_photo_path, embedding, created_at)
+                            VALUES (?, ?, ?, ?)
+                            """,
+                            [
+                                (int(r["person_id"]), str(r["photo_path"]), r["embedding"], now)
+                                for r in conf_rows
+                            ],
+                        )
+                    t_rows = conn.execute(
+                        f"SELECT thumbnail_path FROM faces WHERE photo_id IN ({placeholders})",
+                        id_chunk,
+                    ).fetchall()
+                    thumb_paths.extend(
+                        str(tr["thumbnail_path"]) for tr in t_rows if tr["thumbnail_path"]
                     )
-                t_rows = conn.execute(
-                    f"SELECT thumbnail_path FROM faces WHERE photo_id IN ({placeholders})",
-                    excluded_ids,
-                ).fetchall()
-                thumb_paths = [str(tr["thumbnail_path"]) for tr in t_rows if tr["thumbnail_path"]]
-                conn.execute(
-                    f"""
-                    UPDATE people SET cover_face_id = NULL
-                    WHERE cover_face_id IN (
-                        SELECT id FROM faces WHERE photo_id IN ({placeholders})
+                    conn.execute(
+                        f"""
+                        UPDATE people SET cover_face_id = NULL
+                        WHERE cover_face_id IN (
+                            SELECT id FROM faces WHERE photo_id IN ({placeholders})
+                        )
+                        """,
+                        id_chunk,
                     )
-                    """,
-                    excluded_ids,
-                )
-                conn.execute(f"DELETE FROM photos WHERE id IN ({placeholders})", excluded_ids)
+                    conn.execute(f"DELETE FROM photos WHERE id IN ({placeholders})", id_chunk)
                 conn.execute("COMMIT")
             except Exception:
                 conn.execute("ROLLBACK")
@@ -982,19 +1014,25 @@ class FaceDatabase:
             ids = [int(i) for i in photo_ids]
             if not ids:
                 return []
-            placeholders = ",".join("?" for _ in ids)
             dirty_clause = "" if include_clean_if_explicit_ids else "AND dirty = 1"
-            rows = self._get_conn().execute(
-                f"""
-                SELECT id, path, file_size, mtime, width, height,
-                       existing_keywords, existing_people, dirty
-                FROM photos
-                WHERE id IN ({placeholders}) {dirty_clause}
-                ORDER BY path ASC
-                """,
-                ids,
-            ).fetchall()
-            return [self._row_to_photo(r) for r in rows]
+            rows = []
+            conn = self._get_conn()
+            for id_chunk in _chunked(ids):
+                placeholders = ",".join("?" for _ in id_chunk)
+                rows.extend(
+                    conn.execute(
+                        f"""
+                        SELECT id, path, file_size, mtime, width, height,
+                               existing_keywords, existing_people, dirty
+                        FROM photos
+                        WHERE id IN ({placeholders}) {dirty_clause}
+                        """,
+                        id_chunk,
+                    ).fetchall()
+                )
+            out = [self._row_to_photo(r) for r in rows]
+            out.sort(key=lambda p: p.path)
+            return out
 
         if person_id is not None:
             rows = self._get_conn().execute(
@@ -1366,7 +1404,8 @@ class FaceDatabase:
             f.person_id, pe.name AS person_name,
             f.status,
             f.suggested_person_id, spe.name AS suggested_person_name,
-            f.suggestion_score, f.cluster_id
+            f.suggestion_score, f.cluster_id,
+            f.exclude_from_training
         FROM faces f
         JOIN photos p ON p.id = f.photo_id
         LEFT JOIN people pe ON pe.id = f.person_id
@@ -1402,6 +1441,7 @@ class FaceDatabase:
             ),
             suggestion_score=float(row["suggestion_score"] or 0.0),
             cluster_id=int(row["cluster_id"]) if row["cluster_id"] is not None else None,
+            exclude_from_training=bool(row["exclude_from_training"]),
         )
 
     def get_faces_for_photo(self, photo_id: int) -> List[FaceRecord]:
@@ -1492,26 +1532,63 @@ class FaceDatabase:
             conn = self._get_conn()
             conn.execute("BEGIN")
             try:
-                placeholders = ",".join("?" for _ in ids)
-                # Record rejections for any previous (different) person assignment/suggestion
-                prev_rows = conn.execute(
-                    f"""
-                    SELECT id, person_id, suggested_person_id
-                    FROM faces
-                    WHERE id IN ({placeholders})
-                    """,
-                    ids,
-                ).fetchall()
                 prev_rejections: List[Tuple[int, int, float]] = []
-                for r in prev_rows:
-                    fid = int(r["id"])
-                    if r["person_id"] is not None and int(r["person_id"]) != person_id:
-                        prev_rejections.append((fid, int(r["person_id"]), now))
-                    if (
-                        r["suggested_person_id"] is not None
-                        and int(r["suggested_person_id"]) != person_id
-                    ):
-                        prev_rejections.append((fid, int(r["suggested_person_id"]), now))
+                for id_chunk in _chunked(ids):
+                    placeholders = ",".join("?" for _ in id_chunk)
+                    # Record rejections for any previous (different) person assignment/suggestion
+                    prev_rows = conn.execute(
+                        f"""
+                        SELECT id, person_id, suggested_person_id
+                        FROM faces
+                        WHERE id IN ({placeholders})
+                        """,
+                        id_chunk,
+                    ).fetchall()
+                    for r in prev_rows:
+                        fid = int(r["id"])
+                        if r["person_id"] is not None and int(r["person_id"]) != person_id:
+                            prev_rejections.append((fid, int(r["person_id"]), now))
+                        if (
+                            r["suggested_person_id"] is not None
+                            and int(r["suggested_person_id"]) != person_id
+                        ):
+                            prev_rejections.append((fid, int(r["suggested_person_id"]), now))
+
+                    # Clear cover_face_id from any OTHER person that used these faces as avatar
+                    conn.execute(
+                        f"""
+                        UPDATE people SET cover_face_id = NULL
+                        WHERE id != ? AND cover_face_id IN ({placeholders})
+                        """,
+                        [person_id, *id_chunk],
+                    )
+                    conn.execute(
+                        f"""
+                        UPDATE faces
+                        SET person_id = ?, status = 'confirmed',
+                            suggested_person_id = NULL, suggestion_score = 0.0,
+                            cluster_id = NULL
+                        WHERE id IN ({placeholders})
+                        """,
+                        [person_id, *id_chunk],
+                    )
+                    # Remove any prior rejection for these faces for this person
+                    conn.execute(
+                        f"""
+                        DELETE FROM face_rejections
+                        WHERE person_id = ? AND face_id IN ({placeholders})
+                        """,
+                        [person_id, *id_chunk],
+                    )
+                    # Mark affected photos dirty
+                    conn.execute(
+                        f"""
+                        UPDATE photos SET dirty = 1
+                        WHERE id IN (SELECT DISTINCT photo_id FROM faces WHERE id IN ({placeholders}))
+                        """,
+                        id_chunk,
+                    )
+
                 if prev_rejections:
                     conn.executemany(
                         """
@@ -1520,42 +1597,6 @@ class FaceDatabase:
                         """,
                         prev_rejections,
                     )
-
-                # Clear cover_face_id from any OTHER person that used these faces as avatar
-                conn.execute(
-                    f"""
-                    UPDATE people SET cover_face_id = NULL
-                    WHERE id != ? AND cover_face_id IN ({placeholders})
-                    """,
-                    [person_id, *ids],
-                )
-
-                conn.execute(
-                    f"""
-                    UPDATE faces
-                    SET person_id = ?, status = 'confirmed',
-                        suggested_person_id = NULL, suggestion_score = 0.0,
-                        cluster_id = NULL
-                    WHERE id IN ({placeholders})
-                    """,
-                    [person_id, *ids],
-                )
-                # Remove any prior rejection for these faces for this person
-                conn.execute(
-                    f"""
-                    DELETE FROM face_rejections
-                    WHERE person_id = ? AND face_id IN ({placeholders})
-                    """,
-                    [person_id, *ids],
-                )
-                # Mark affected photos dirty
-                conn.execute(
-                    f"""
-                    UPDATE photos SET dirty = 1
-                    WHERE id IN (SELECT DISTINCT photo_id FROM faces WHERE id IN ({placeholders}))
-                    """,
-                    ids,
-                )
                 # Ensure person has a cover thumbnail
                 conn.execute(
                     """
@@ -1587,15 +1628,16 @@ class FaceDatabase:
                     """,
                     [(fid, person_id, now) for fid in ids],
                 )
-                placeholders = ",".join("?" for _ in ids)
-                conn.execute(
-                    f"""
-                    UPDATE faces
-                    SET status = 'unassigned', suggested_person_id = NULL, suggestion_score = 0.0
-                    WHERE id IN ({placeholders}) AND suggested_person_id = ? AND status = 'suggested'
-                    """,
-                    [*ids, person_id],
-                )
+                for id_chunk in _chunked(ids):
+                    placeholders = ",".join("?" for _ in id_chunk)
+                    conn.execute(
+                        f"""
+                        UPDATE faces
+                        SET status = 'unassigned', suggested_person_id = NULL, suggestion_score = 0.0
+                        WHERE id IN ({placeholders}) AND suggested_person_id = ? AND status = 'suggested'
+                        """,
+                        [*id_chunk, person_id],
+                    )
                 conn.execute("COMMIT")
                 return len(ids)
             except Exception:
@@ -1616,48 +1658,52 @@ class FaceDatabase:
             conn = self._get_conn()
             conn.execute("BEGIN")
             try:
-                placeholders = ",".join("?" for _ in ids)
-                prev_rows = conn.execute(
-                    f"""
-                    SELECT id, person_id FROM faces
-                    WHERE id IN ({placeholders}) AND person_id IS NOT NULL
-                    """,
-                    ids,
-                ).fetchall()
-                if prev_rows:
+                prev_rejections: List[Tuple[int, int, float]] = []
+                for id_chunk in _chunked(ids):
+                    placeholders = ",".join("?" for _ in id_chunk)
+                    prev_rows = conn.execute(
+                        f"""
+                        SELECT id, person_id FROM faces
+                        WHERE id IN ({placeholders}) AND person_id IS NOT NULL
+                        """,
+                        id_chunk,
+                    ).fetchall()
+                    for r in prev_rows:
+                        prev_rejections.append((int(r["id"]), int(r["person_id"]), now))
+                    conn.execute(
+                        f"""
+                        UPDATE photos SET dirty = 1
+                        WHERE id IN (
+                            SELECT DISTINCT photo_id FROM faces
+                            WHERE id IN ({placeholders}) AND status = 'confirmed'
+                        )
+                        """,
+                        id_chunk,
+                    )
+                    conn.execute(
+                        f"""
+                        UPDATE people SET cover_face_id = NULL
+                        WHERE cover_face_id IN ({placeholders})
+                        """,
+                        id_chunk,
+                    )
+                    conn.execute(
+                        f"""
+                        UPDATE faces
+                        SET person_id = NULL, status = 'unassigned',
+                            suggested_person_id = NULL, suggestion_score = 0.0
+                        WHERE id IN ({placeholders})
+                        """,
+                        id_chunk,
+                    )
+                if prev_rejections:
                     conn.executemany(
                         """
                         INSERT OR IGNORE INTO face_rejections (face_id, person_id, rejected_at)
                         VALUES (?, ?, ?)
                         """,
-                        [(int(r["id"]), int(r["person_id"]), now) for r in prev_rows],
+                        prev_rejections,
                     )
-                conn.execute(
-                    f"""
-                    UPDATE photos SET dirty = 1
-                    WHERE id IN (
-                        SELECT DISTINCT photo_id FROM faces
-                        WHERE id IN ({placeholders}) AND status = 'confirmed'
-                    )
-                    """,
-                    ids,
-                )
-                conn.execute(
-                    f"""
-                    UPDATE people SET cover_face_id = NULL
-                    WHERE cover_face_id IN ({placeholders})
-                    """,
-                    ids,
-                )
-                conn.execute(
-                    f"""
-                    UPDATE faces
-                    SET person_id = NULL, status = 'unassigned',
-                        suggested_person_id = NULL, suggestion_score = 0.0
-                    WHERE id IN ({placeholders})
-                    """,
-                    ids,
-                )
                 conn.execute("COMMIT")
                 return len(ids)
             except Exception:
@@ -1672,34 +1718,35 @@ class FaceDatabase:
             conn = self._get_conn()
             conn.execute("BEGIN")
             try:
-                placeholders = ",".join("?" for _ in ids)
-                conn.execute(
-                    f"""
-                    UPDATE photos SET dirty = 1
-                    WHERE id IN (
-                        SELECT DISTINCT photo_id FROM faces
-                        WHERE id IN ({placeholders}) AND status = 'confirmed'
+                for id_chunk in _chunked(ids):
+                    placeholders = ",".join("?" for _ in id_chunk)
+                    conn.execute(
+                        f"""
+                        UPDATE photos SET dirty = 1
+                        WHERE id IN (
+                            SELECT DISTINCT photo_id FROM faces
+                            WHERE id IN ({placeholders}) AND status = 'confirmed'
+                        )
+                        """,
+                        id_chunk,
                     )
-                    """,
-                    ids,
-                )
-                conn.execute(
-                    f"""
-                    UPDATE people SET cover_face_id = NULL
-                    WHERE cover_face_id IN ({placeholders})
-                    """,
-                    ids,
-                )
-                conn.execute(
-                    f"""
-                    UPDATE faces
-                    SET person_id = NULL, status = 'ignored',
-                        suggested_person_id = NULL, suggestion_score = 0.0,
-                        cluster_id = NULL
-                    WHERE id IN ({placeholders})
-                    """,
-                    ids,
-                )
+                    conn.execute(
+                        f"""
+                        UPDATE people SET cover_face_id = NULL
+                        WHERE cover_face_id IN ({placeholders})
+                        """,
+                        id_chunk,
+                    )
+                    conn.execute(
+                        f"""
+                        UPDATE faces
+                        SET person_id = NULL, status = 'ignored',
+                            suggested_person_id = NULL, suggestion_score = 0.0,
+                            cluster_id = NULL
+                        WHERE id IN ({placeholders})
+                        """,
+                        id_chunk,
+                    )
                 conn.execute("COMMIT")
                 return len(ids)
             except Exception:
@@ -1712,14 +1759,21 @@ class FaceDatabase:
         ids = [int(fid) for fid in face_ids]
         with self._write_lock:
             conn = self._get_conn()
-            placeholders = ",".join("?" for _ in ids)
-            conn.execute(
-                f"""
-                UPDATE faces SET status = 'unassigned'
-                WHERE id IN ({placeholders}) AND status = 'ignored'
-                """,
-                ids,
-            )
+            conn.execute("BEGIN")
+            try:
+                for id_chunk in _chunked(ids):
+                    placeholders = ",".join("?" for _ in id_chunk)
+                    conn.execute(
+                        f"""
+                        UPDATE faces SET status = 'unassigned'
+                        WHERE id IN ({placeholders}) AND status = 'ignored'
+                        """,
+                        id_chunk,
+                    )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
             return len(ids)
 
     def get_photo_by_id(self, photo_id: int) -> Optional[PhotoRecord]:
@@ -1829,47 +1883,116 @@ class FaceDatabase:
     # Embeddings & Bulk Suggestion/Cluster Updates
     # ------------------------------------------------------------------
 
-    def get_confirmed_embeddings_by_person(self) -> Dict[int, np.ndarray]:
+    def set_faces_training_excluded(self, face_ids: Sequence[int], excluded: bool) -> int:
+        """
+        Mark or unmark faces as excluded from AI reference training.
+        Excluded faces remain tagged as their person and export to metadata,
+        but are never used as reference embeddings for suggestions.
+        """
+        if not face_ids:
+            return 0
+        ids = [int(fid) for fid in face_ids]
+        val = 1 if excluded else 0
+        with self._write_lock:
+            conn = self._get_conn()
+            conn.execute("BEGIN")
+            try:
+                for id_chunk in _chunked(ids):
+                    placeholders = ",".join("?" for _ in id_chunk)
+                    conn.execute(
+                        f"UPDATE faces SET exclude_from_training = ? WHERE id IN ({placeholders})",
+                        [val, *id_chunk],
+                    )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        return len(ids)
+
+    def get_confirmed_embeddings_by_person(
+        self,
+        min_ref_det_score: float = 0.72,
+        min_ref_box_px: float = 40.0,
+        min_clear_faces: int = 3,
+    ) -> Dict[int, np.ndarray]:
         """
         Return {person_id: np.ndarray of shape (N, 512) float32} combining
-        currently confirmed active faces (excluding manual zero-embedding boxes)
-        AND archived learned embeddings from previously removed folders.
+        currently confirmed active faces AND archived learned embeddings.
+
+        Quality gate:
+        - Always excludes manual boxes (det_score <= 0) and faces explicitly
+          marked exclude_from_training = 1.
+        - When a person has at least `min_clear_faces` high-confidence clear
+          faces (det_score >= 0.72 and bbox >= 40px), uses ONLY those clear
+          faces as AI references so blurry/side-profile/back-of-head photos
+          never pollute suggestions.
         """
         conn = self._get_conn()
-        rows = conn.execute(
+        active_rows = conn.execute(
             """
-            SELECT person_id, embedding
+            SELECT person_id, embedding, det_score,
+                   (bbox_x2 - bbox_x1) AS bw, (bbox_y2 - bbox_y1) AS bh
             FROM faces
-            WHERE status = 'confirmed' AND person_id IS NOT NULL AND det_score > 0.0
-            UNION ALL
-            SELECT person_id, embedding
-            FROM person_embeddings
+            WHERE status = 'confirmed'
+              AND person_id IS NOT NULL
+              AND det_score > 0.0
+              AND exclude_from_training = 0
             """
         ).fetchall()
-        grouped: Dict[int, List[np.ndarray]] = {}
-        for r in rows:
+        archived_rows = conn.execute(
+            "SELECT person_id, embedding FROM person_embeddings"
+        ).fetchall()
+
+        clear_by_person: Dict[int, List[np.ndarray]] = {}
+        all_by_person: Dict[int, List[np.ndarray]] = {}
+
+        for r in active_rows:
             pid = int(r["person_id"])
             vec = self.decode_embedding(r["embedding"])
-            if float(np.linalg.norm(vec)) > 1e-6:
-                grouped.setdefault(pid, []).append(vec)
-        return {pid: np.vstack(vecs).astype(np.float32) for pid, vecs in grouped.items()}
+            if float(np.linalg.norm(vec)) <= 1e-6:
+                continue
+            all_by_person.setdefault(pid, []).append(vec)
+            det_s = float(r["det_score"] or 0.0)
+            min_side = min(float(r["bw"] or 0.0), float(r["bh"] or 0.0))
+            if det_s >= min_ref_det_score and min_side >= min_ref_box_px:
+                clear_by_person.setdefault(pid, []).append(vec)
+
+        for r in archived_rows:
+            pid = int(r["person_id"])
+            vec = self.decode_embedding(r["embedding"])
+            if float(np.linalg.norm(vec)) <= 1e-6:
+                continue
+            all_by_person.setdefault(pid, []).append(vec)
+            clear_by_person.setdefault(pid, []).append(vec)
+
+        out: Dict[int, np.ndarray] = {}
+        for pid, all_vecs in all_by_person.items():
+            clear_vecs = clear_by_person.get(pid, [])
+            chosen = clear_vecs if len(clear_vecs) >= min_clear_faces else all_vecs
+            if chosen:
+                out[pid] = np.vstack(chosen).astype(np.float32)
+        return out
 
     def get_embeddings_for_face_ids(self, face_ids: Sequence[int]) -> Tuple[List[int], np.ndarray]:
         """Return (face_ids, embeddings_matrix) for detected faces (det_score > 0)."""
         if not face_ids:
             return [], np.empty((0, self.EMBEDDING_DIM), dtype=np.float32)
         ids = [int(fid) for fid in face_ids]
-        placeholders = ",".join("?" for _ in ids)
-        rows = self._get_conn().execute(
-            f"SELECT id, embedding FROM faces WHERE id IN ({placeholders}) AND det_score > 0.0",
-            ids,
-        ).fetchall()
-        if not rows:
+        conn = self._get_conn()
+        found_ids: List[int] = []
+        vecs: List[np.ndarray] = []
+        for id_chunk in _chunked(ids):
+            placeholders = ",".join("?" for _ in id_chunk)
+            rows = conn.execute(
+                f"SELECT id, embedding FROM faces WHERE id IN ({placeholders}) AND det_score > 0.0",
+                id_chunk,
+            ).fetchall()
+            for r in rows:
+                found_ids.append(int(r["id"]))
+                vecs.append(self.decode_embedding(r["embedding"]))
+        if not found_ids:
             return [], np.empty((0, self.EMBEDDING_DIM), dtype=np.float32)
-        found_ids = [int(r["id"]) for r in rows]
-        matrix = np.vstack([self.decode_embedding(r["embedding"]) for r in rows]).astype(
-            np.float32
-        )
+        matrix = np.vstack(vecs).astype(np.float32)
         return found_ids, matrix
 
     def get_candidate_unassigned_embeddings(self) -> Tuple[List[int], np.ndarray]:
@@ -1964,6 +2087,15 @@ class FaceDatabase:
         unassigned = conn.execute(
             "SELECT COUNT(*) AS c FROM faces WHERE status IN ('unassigned', 'suggested')"
         ).fetchone()["c"]
+        named_clusters = conn.execute(
+            "SELECT COUNT(DISTINCT cluster_id) AS c FROM faces "
+            "WHERE status IN ('unassigned', 'suggested') AND cluster_id IS NOT NULL AND cluster_id >= 0"
+        ).fetchone()["c"]
+        singleton_clusters = conn.execute(
+            "SELECT COUNT(*) AS c FROM faces "
+            "WHERE status IN ('unassigned', 'suggested') AND (cluster_id IS NULL OR cluster_id < 0)"
+        ).fetchone()["c"]
+        clusters = int(named_clusters) + int(singleton_clusters)
         ignored = conn.execute(
             "SELECT COUNT(*) AS c FROM faces WHERE status = 'ignored'"
         ).fetchone()["c"]
@@ -1976,6 +2108,76 @@ class FaceDatabase:
             "confirmed": int(confirmed),
             "suggested": int(suggested),
             "unassigned": int(unassigned),
+            "clusters": int(clusters),
             "ignored": int(ignored),
             "dirty": int(dirty),
         }
+
+    def get_all_photos_for_keyword_cleanup(self) -> List[Tuple[int, str, List[str]]]:
+        """
+        Return [(photo_id, path, known_person_names), ...] for every photo in the
+        database, combining existing_people + current confirmed face names.
+        """
+        conn = self._get_conn()
+        photo_rows = conn.execute(
+            "SELECT id, path, existing_people FROM photos ORDER BY path ASC"
+        ).fetchall()
+        face_rows = conn.execute(
+            """
+            SELECT f.photo_id, p.name
+            FROM faces f
+            JOIN people p ON p.id = f.person_id
+            WHERE f.status = 'confirmed' AND p.name IS NOT NULL
+            """
+        ).fetchall()
+        by_photo: Dict[int, List[str]] = {}
+        for fr in face_rows:
+            by_photo.setdefault(int(fr["photo_id"]), []).append(str(fr["name"]))
+
+        out: List[Tuple[int, str, List[str]]] = []
+        for pr in photo_rows:
+            pid = int(pr["id"])
+            names: List[str] = list(by_photo.get(pid, ()))
+            try:
+                ex_ppl = json.loads(pr["existing_people"] or "[]")
+                if isinstance(ex_ppl, list):
+                    names.extend(str(x) for x in ex_ppl if x)
+            except Exception:
+                pass
+            dedup = list(dict.fromkeys(n.strip() for n in names if n and n.strip()))
+            out.append((pid, str(pr["path"]), dedup))
+        return out
+
+    def update_photos_after_keyword_cleanup(
+        self, cleaned: Sequence[Tuple[int, int, float, List[str]]]
+    ) -> None:
+        """
+        Update file_size, mtime, and existing_keywords in SQLite after stripping
+        person names from keywords so incremental scans stay in sync.
+        """
+        if not cleaned:
+            return
+        with self._write_lock:
+            conn = self._get_conn()
+            conn.execute("BEGIN")
+            try:
+                conn.executemany(
+                    """
+                    UPDATE photos
+                    SET file_size = ?, mtime = ?, existing_keywords = ?
+                    WHERE id = ?
+                    """,
+                    [
+                        (
+                            int(new_size),
+                            float(new_mtime),
+                            json.dumps(list(remaining_kw), ensure_ascii=False),
+                            int(photo_id),
+                        )
+                        for photo_id, new_size, new_mtime, remaining_kw in cleaned
+                    ],
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
