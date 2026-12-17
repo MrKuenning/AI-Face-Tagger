@@ -1,105 +1,124 @@
 @echo off
-setlocal
+setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 
 echo ============================================================
-echo   Photo ^& Slide Duplicate Finder - Setup / Installer
+echo   AI Face Tagger - Installation Script
 echo ============================================================
 echo.
 
-set "USE_CUDA=0"
-if /i "%~1"=="--cuda" set "USE_CUDA=1"
-
-REM Pick base Python: prefer Python 3.10 for DirectML compatibility if py launcher has it
-set "BASE_PY="
-if "%USE_CUDA%"=="0" (
-    py -3.10 --version >nul 2>&1
-    if not errorlevel 1 set "BASE_PY=py -3.10"
-)
-if not defined BASE_PY (
-    where python >nul 2>&1
-    if errorlevel 1 (
-        echo [ERROR] Python was not found on PATH.
-        echo Please install Python 3.10 ^(64-bit^) from https://www.python.org/downloads/
-        echo and check "Add Python to PATH" during installation.
-        pause
-        exit /b 1
-    )
-    set "BASE_PY=python"
+REM Check for Python
+where python >nul 2>nul
+if errorlevel 1 (
+    echo [ERROR] Python was not found on your PATH.
+    echo Please install Python 3.10+ from https://www.python.org/downloads/
+    echo and check "Add Python to PATH" during installation.
+    echo.
+    pause
+    exit /b 1
 )
 
+for /f "tokens=2 delims= " %%v in ('python --version 2^>^&1') do set PYVER=%%v
+echo Found Python %PYVER%
+
+REM Create virtual environment if needed
 if not exist ".venv\Scripts\python.exe" (
-    echo Creating virtual environment in .venv using %BASE_PY% ...
-    %BASE_PY% -m venv .venv
+    echo.
+    echo Creating virtual environment in .venv ...
+    python -m venv .venv
     if errorlevel 1 (
         echo [ERROR] Failed to create virtual environment.
         pause
         exit /b 1
     )
 ) else (
-    echo Using existing virtual environment in .venv
+    echo Virtual environment .venv already exists.
 )
-
-set "VENV_PY=%~dp0.venv\Scripts\python.exe"
-for /f "delims=" %%V in ('"%VENV_PY%" --version 2^>^&1') do echo Virtual env Python: %%V
 
 echo.
 echo Upgrading pip...
-"%VENV_PY%" -m pip install --upgrade pip
+".venv\Scripts\python.exe" -m pip install --upgrade pip
 
 echo.
-if "%USE_CUDA%"=="1" (
-    echo Installing PyTorch with CUDA 12.4 support + dependencies...
-    "%VENV_PY%" -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
-    if errorlevel 1 (
-        echo [ERROR] CUDA PyTorch installation failed.
-        pause
-        exit /b 1
-    )
-    "%VENV_PY%" -m pip install -r requirements.txt
-    goto :check_result
-)
-
-REM DirectML path (default)
-"%VENV_PY%" -c "import torch_directml" >nul 2>&1
-if not errorlevel 1 (
-    echo DirectML ^(torch-directml^) is already installed in .venv.
-    "%VENV_PY%" -m pip install -r requirements.txt
-    goto :check_result
-)
-
-"%VENV_PY%" -c "import sys, platform; ok = (sys.version_info[:2] == (3, 10) and platform.architecture()[0] == '64bit'); sys.exit(0 if ok else 1)"
-if errorlevel 1 (
-    echo [NOTE] DirectML ^(torch-directml^) only publishes wheels for 64-bit Python 3.10.
-    echo        This .venv is using a different Python version, so DirectML cannot be installed here.
-    echo        To enable DirectML: install 64-bit Python 3.10, delete .venv, and re-run install_windows.bat
-    echo        ^(Or run "install_windows.bat --cuda" if you have an NVIDIA GPU.^)
-    echo.
-    echo Continuing with standard requirements.txt ^(CPU PyTorch^)...
-    "%VENV_PY%" -m pip install -r requirements.txt
-    goto :check_result
-)
-
-echo Installing DirectML GPU acceleration ^(lightweight, works on NVIDIA/AMD/Intel GPUs^)...
-echo ^(Tip: run "install_windows.bat --cuda" if you prefer NVIDIA CUDA instead.^)
-"%VENV_PY%" -m pip install --pre torch-directml
+echo Installing dependencies from requirements.txt ...
+".venv\Scripts\python.exe" -m pip install -r requirements.txt
 if errorlevel 1 (
     echo.
-    echo [WARNING] DirectML install failed. Continuing with standard requirements.txt...
-)
-"%VENV_PY%" -m pip install -r requirements.txt
-
-:check_result
-if errorlevel 1 (
-    echo.
-    echo [ERROR] Dependency installation failed. See output above.
+    echo [ERROR] Failed to install Python dependencies.
     pause
     exit /b 1
 )
 
+REM GPU Acceleration Backend Choice
+echo.
+echo Select ONNX Runtime backend for face detection:
+echo   [1] NVIDIA CUDA 13 GPU (Recommended for RTX 50-series / Blackwell)
+echo   [2] NVIDIA CUDA 12 GPU (RTX 20/30/40-series)
+echo   [3] DirectML GPU (AMD / Intel / Windows fallback)
+echo   [4] CPU only (Slowest)
+choice /C 1234 /N /M "Choose backend [1, 2, 3, or 4]: "
+set BACKEND_CHOICE=%errorlevel%
+
+if "%BACKEND_CHOICE%"=="1" (
+    echo.
+    echo Switching cleanly to latest onnxruntime-gpu + CUDA 13 / cuDNN 9 runtime wheels...
+    ".venv\Scripts\python.exe" -m pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml nvidia-cuda-runtime-cu12 nvidia-cudnn-cu12 nvidia-cublas-cu12 nvidia-cufft-cu12 nvidia-curand-cu12 nvidia-cuda-nvrtc-cu12 nvidia-nvjitlink-cu12
+    if exist ".venv\Lib\site-packages\onnxruntime" rmdir /s /q ".venv\Lib\site-packages\onnxruntime"
+    if exist ".venv\Lib\site-packages\nvidia" rmdir /s /q ".venv\Lib\site-packages\nvidia"
+    ".venv\Scripts\python.exe" -m pip install --no-cache-dir --force-reinstall onnxruntime-gpu "nvidia-cuda-runtime<13.5" nvidia-cublas nvidia-cufft nvidia-curand "nvidia-cuda-nvrtc<13.5" "nvidia-nvjitlink<13.5" nvidia-cudnn-cu13
+) else if "%BACKEND_CHOICE%"=="2" (
+    echo.
+    echo Switching cleanly to onnxruntime-gpu 1.22.0 + CUDA 12 / cuDNN 9 runtime wheels...
+    ".venv\Scripts\python.exe" -m pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml nvidia-cuda-runtime nvidia-cublas nvidia-cufft nvidia-curand nvidia-cuda-nvrtc nvidia-nvjitlink nvidia-cudnn-cu13
+    if exist ".venv\Lib\site-packages\onnxruntime" rmdir /s /q ".venv\Lib\site-packages\onnxruntime"
+    if exist ".venv\Lib\site-packages\nvidia" rmdir /s /q ".venv\Lib\site-packages\nvidia"
+    ".venv\Scripts\python.exe" -m pip install --no-cache-dir --force-reinstall "onnxruntime-gpu==1.22.0" nvidia-cuda-runtime-cu12 nvidia-cudnn-cu12 nvidia-cublas-cu12 nvidia-cufft-cu12 nvidia-curand-cu12 nvidia-cuda-nvrtc-cu12 nvidia-nvjitlink-cu12
+) else if "%BACKEND_CHOICE%"=="3" (
+    echo.
+    echo Switching cleanly to onnxruntime-directml...
+    ".venv\Scripts\python.exe" -m pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml
+    if exist ".venv\Lib\site-packages\onnxruntime" rmdir /s /q ".venv\Lib\site-packages\onnxruntime"
+    ".venv\Scripts\python.exe" -m pip install --no-cache-dir onnxruntime-directml
+)
+
+echo.
+echo Verifying ONNX Runtime...
+".venv\Scripts\python.exe" -c "import onnxruntime as ort; assert hasattr(ort, 'InferenceSession'), 'Missing InferenceSession'; print('ONNX Runtime OK:', ort.__version__, ort.get_available_providers())"
+if errorlevel 1 (
+    echo.
+    echo [WARNING] ONNX Runtime verification failed. Reinstalling CPU onnxruntime cleanly...
+    ".venv\Scripts\python.exe" -m pip uninstall -y onnxruntime onnxruntime-gpu onnxruntime-directml
+    if exist ".venv\Lib\site-packages\onnxruntime" rmdir /s /q ".venv\Lib\site-packages\onnxruntime"
+    ".venv\Scripts\python.exe" -m pip install --no-cache-dir onnxruntime
+)
+
+echo.
+REM Check ExifTool availability
+where exiftool >nul 2>nul
+if %errorlevel%==0 (
+    for /f "delims=" %%e in ('exiftool -ver 2^>^&1') do set ETVER=%%e
+    echo ExifTool detected - version !ETVER!
+) else if exist "%LOCALAPPDATA%\Programs\ExifTool\ExifTool.exe" (
+    echo ExifTool detected at "%LOCALAPPDATA%\Programs\ExifTool\ExifTool.exe".
+) else (
+    echo [NOTE] ExifTool was not found on PATH.
+    echo ExifTool is needed to save face tags back to photo files.
+    where winget >nul 2>nul
+    if !errorlevel!==0 (
+        choice /C YN /M "Install ExifTool automatically now via winget"
+        if !errorlevel!==1 (
+            echo Installing ExifTool via winget...
+            winget install --id OliverBetz.ExifTool -e --accept-source-agreements --accept-package-agreements
+        )
+    ) else (
+        echo You can install it from: https://exiftool.org/
+    )
+)
+
 echo.
 echo ============================================================
-echo   Installation complete! Double-click run_windows.bat to launch.
+echo   Installation complete! Run run.bat to start the app.
 echo ============================================================
+echo.
 pause
-exit /b 0
+endlocal
