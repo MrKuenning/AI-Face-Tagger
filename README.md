@@ -1,107 +1,170 @@
-# Photo & Slide Duplicate Finder — v1.0
+<p align="center">
+  🚀 <strong><a href="https://mrkuenning.github.io">Explore more apps &amp; tools in the MrKuenning App Portfolio →</a></strong>
+</p>
 
-A local Windows desktop application built with **PyQt6** and **OpenCLIP** (`open_clip_torch`) for:
-1. **Finding & reviewing duplicate/similar scanned photos and slides** across thousands of images—even when resolution/DPI, crop/border, orientation, or exposure (bright vs. dark) differ.
-2. **Grouping scanned photos into visual events to date them**—propagating dates from similar dated photos, spotting date outliers, and batch-writing lossless EXIF + Windows Created/Modified dates.
+# AI Face Tagger
 
-## Key Features (v1.0)
+<p align="center">
+  <img src="app/icon.png" alt="AI Face Tagger Logo" width="128" />
+</p>
 
-### Core Engine & Performance
-- **CLIP Visual Similarity Engine (`app/indexer.py`)**: Extracts L2-normalized image embeddings in batches using **DirectML** (lightweight Windows GPU acceleration for NVIDIA, AMD, and Intel GPUs), **CUDA**, **Apple MPS**, or **CPU** with `ViT-B-32` (fast) or `ViT-L-14` (high accuracy), plus optional 90°/180°/270° rotation-invariant matching.
-- **Live GPU / CPU Indicator**: Top status bar badge shows the active compute backend (`⚡ DirectML (...)`, `⚡ CUDA (...)`, or `CPU Mode`) on startup and during scans.
-- **SQLite Incremental Cache (`app/db.py`)**: Caches file paths, sizes, `mtime`, dimensions, quality scores, EXIF dates, and embeddings in `data/photo_index.sqlite3` so re-scans skip unchanged files and resume cleanly after pause/cancel.
-- **Safe Folder Filtering**: Automatically skips `.`-prefixed hidden/backup folders (such as `.picasaoriginals` and `.thumbnails`) and your Quarantine folder.
+A desktop photo-organizing app that automatically detects faces, groups similar people together, and saves face tags directly into your photos for anyone managing a large personal photo library.
 
-### `🔍 Duplicates` Tab
-- **Objective Quality & Higher-DPI Ranking (`app/quality.py`)**: Scores candidates by **Resolution/DPI (55%)**, **Sharpness via Laplacian variance (25%)**, and **Exposure & tonal balance (20%)** (all customizable in **⚙ Settings…**). Correctly reads EXIF **Date Taken** (`DateTimeOriginal` / `DateTimeDigitized` in Exif SubIFD) before falling back to IFD0 `DateTime` or file modified date.
-- **AI Edit & Original Pair Protection (`app/matcher.py`)**: Automatically detects `_AIEdit...` filenames, tags **`✦ AI EDIT`** and **`◈ ORIGINAL`**, provides a `Has AI Edit + Original` filter, and keeps both the best Original and the best copy of each distinct AI Edit by default.
-- **Responsive Review Stage (`app/ui_main.py`)**: Prominent large filenames, synchronized zoom/pan, **`100%`** button to zoom all images in a group to true 1:1 original pixels for side-by-side DPI/resolution comparison, **`1:1`** full-res lightbox inspector, **`Folder`** reveal, and consolidated **⚙ Settings…** dialog.
-- **Safe File Handling & Audit Logs (`app/file_ops.py`)**: Never permanently deletes files directly. Moves rejects to a **Quarantine folder** (preserving relative directory structure + **Undo Last**) or the **OS Recycle Bin / Trash** (`send2trash` / `QFile.moveToTrash()`). Kept files are never modified, preserving original timestamps. Every apply writes CSV & JSON audit logs.
+![Version](https://img.shields.io/badge/Version-v1.1-blue?style=flat)
+![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat&logo=python&logoColor=white)
+![UI](https://img.shields.io/badge/UI-PyQt6-41CD52?style=flat&logo=qt&logoColor=white)
+![Engine](https://img.shields.io/badge/Engine-InsightFace-orange?style=flat)
+![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey?style=flat)
 
-### `📅 Date Photos` Tab
-- **Visual Event & Outlier Grouping (`app/dater.py`)**: Reuses cached CLIP embeddings at looser event thresholds (`0.82` Tight / `0.76` Balanced / `0.70` Loose / `0.64` Very Loose) to group photos from the same event or roll of film.
-- **Color-Coded Date Sections & Conflict Detection**: Automatically flags undated photos (no EXIF date or year ≥ configurable cutoff, default `2026`) and **Date Outliers** (e.g., `1986 (7) vs 1984 (2)`), separating each event into clearly labeled **`⚠ NEEDS DATE`**, **`⚠ DATE OUTLIER`**, and **`✓ MAJORITY DATE`** sections with one-click date suggestions and decade quick-picks (`1950s`–`1990s`).
-- **Lossless EXIF + Windows Timestamps + Undo**: Accepts flexible dates (`1970s`, `1974`, `1974-06`, `1974-06-15`), writes EXIF `DateTimeOriginal` losslessly (`pyexiv2` / `piexif`, no pixel re-compression), updates both Windows **Created** and **Modified** timestamps via `SetFileTime` (supporting pre-1970 dates back to 1601), updates the SQLite cache, and supports **Undo Last Date**.
+---
 
-## Project Structure
+<!-- TODO: Add screenshot of the main app UI -->
+
+---
+
+## Key Features
+
+- **Automatic Face Detection & Grouping:** Scans your photo folders, finds faces, and groups unnamed faces of the same person together so you can tag dozens of photos at once.
+- **Smart People Suggestions:** Learns what each person looks like as you tag them and suggests matching faces across your library with a live confidence slider.
+- **Interactive Full-Photo Tagger:** Open any photo to see color-coded boxes around every face, zoom and pan around group shots, or draw a box manually if a face was missed.
+- **Browse by Person or by Folder:** Switch between a Picasa-style People sidebar and a full folder tree with filters to quickly find untagged or partially tagged photos.
+- **Safe, Standard Photo Tagging:** Saves people's names directly into your photo files so other photo apps can read them, while keeping your original photo dates and other tags intact.
+- **Fast on GPU, Smooth on CPU:** Supports graphics-card acceleration for large libraries, while still running decently on CPU-only computers.
+
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/31c6cd27-03c6-4429-b518-0d3b28a054c4" alt="People Manager showing confirmed faces and suggested matches" width="860" />
+  <br />
+  <em>Person view displaying confirmed tags alongside suggested photo matches.</em>
+</p>
+
+---
+
+## Quick Start
+
+### Prebuilt Release (Windows)
+1. Download **`AI Face Tagger.exe`** from the [GitHub Releases](https://github.com/MrKuenning/AI-Face-Tagger/releases/) page.
+2. Double-click **`AI Face Tagger.exe`** to launch the app (no Python installation required).
+3. *(Optional)* To save tags back into your photo files, install **ExifTool** when prompted inside the app (or via `winget install --id OliverBetz.ExifTool -e`).
+
+<details>
+<summary>Install and Run from Source</summary>
+
+#### Prerequisites
+- **Python 3.10+**
+- **ExifTool** (required to write face tags back to photo files; reading existing tags works without it):
+  - **Windows:** `winget install --id OliverBetz.ExifTool -e` *(or accept the automatic in-app prompt)*
+  - **macOS:** `brew install exiftool`
+  - **Linux (Debian/Ubuntu):** `sudo apt install libimage-exiftool-perl`
+- **Hardware / GPU Notes:** Works on **CPU-only** systems out of the box. For faster scanning on large libraries, **NVIDIA CUDA 13** (RTX 50-series / Blackwell), **NVIDIA CUDA 12**, and **Windows DirectML** are supported with automatic CPU fallback.
+
+#### Windows
+1. Clone or download this repository.
+2. Double-click **`Install (Windows).bat`** (creates `.venv`, installs dependencies, lets you choose CUDA 13 / CUDA 12 / DirectML / CPU, and offers to install ExifTool via `winget`).
+3. Double-click **`Run (Windows).bat`** to launch the app.
+4. *(Optional)* Double-click **`releases\build_exe.bat`** to package a standalone Windows executable in `releases\AI Face Tagger.exe`.
+
+#### macOS & Linux
+```bash
+chmod +x "Install (Linux & macOS).sh" "Run (Linux & macOS).sh"
+./"Install (Linux & macOS).sh"
+./"Run (Linux & macOS).sh"
+```
+
+</details>
+
+---
+
+## Usage Guide
+
+### 1. Add Your Photo Folders
+Open the **Photo Library Folders** dialog to attach permanent photo folders or run a one-time **Quick Scan** (drag-and-drop is also supported). You can add wildcard **Exclude** patterns (pre-filled with common cache/thumbnail folders like `@eaDir`, `.thumbnails`, and `.cache`) and force-rescan a single folder without re-scanning your entire library.
+
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/963edf32-0abf-4bfc-b9fd-34eb32d70df4" alt="Photo Library Folders and Exclusions dialog" width="560" />
+  <br />
+  <em>Folder manager for adding photo sources, forcing single-source rescans, and configuring exclusion patterns.</em>
+</p>
+
+### 2. Review People & Suggested Matches
+Select any person in the left sidebar to view their **Confirmed Faces** alongside **Suggested Matches**. Use the live **Confidence Threshold** slider to adjust how strict the suggestions are, and confirm or reject matches individually or in bulk. You can also sort people by suggestions, tagged count, first name, or last name, and adjust thumbnail sizes (`72px`–`260px`).
+
+<!-- TODO: Add screenshot of Unnamed Face Clusters view -->
+
+### 3. Tag Faces in Full-Photo View
+Double-click any face thumbnail or open any image from **All Photos** to launch the interactive **Full-Photo Tagger**:
+- Click any color-coded face box (**Green** = Tagged, **Blue** = Currently Editing, **Amber** = Suggested, **Gray** = Untagged) to assign a person from the ranked candidate picker or search by name.
+- Scroll to zoom (`100%`–`800%`), drag to pan, toggle **`Face Boxes: ON/OFF`**, or click **`+ Add Box`** to draw a box around an undetected face.
+
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/f057148d-45e7-4ff7-ae00-e4f73138decd" alt="Interactive Photo Tagger with face boxes and ranked person picker" width="860" />
+  <br />
+  <em>Full-photo tagging dialog with zoomable canvas, color-coded face boxes, and ranked candidate picker.</em>
+</p>
+
+### 4. Save Tags to Your Photos
+When you're ready, save your changes globally, per folder, per person, or for selected photos. Your original file modification timestamps and existing non-person keywords are preserved.
+
+---
+
+## All Features
+
+<details>
+<summary>Click to expand full technical feature list</summary>
+
+- **Face Detection & Embeddings (`InsightFace buffalo_l`):**
+  - Extracts 512-D face embeddings via `insightface` + `onnxruntime` / `onnxruntime-gpu`.
+  - Supports **NVIDIA CUDA 13** (RTX 50-series / Blackwell), **NVIDIA CUDA 12**, **Windows DirectML**, and **CPU** execution with an isolated GPU safety probe and automatic CPU fallback.
+- **Adaptive Suggestions & Clustering (Zero Retraining):**
+  - Vectorized NumPy hybrid cosine similarity (`65% max + 35% top-3 average`) with per-person rejection memory and live confidence threshold slider.
+  - **Unnamed Face Clusters** using `scikit-learn` sorted by **Best Guess %** or **Cluster Size**.
+- **SQLite Storage Layer (`faces.db` + `thumbs.db`):**
+  - Stores 512-D embeddings in `.cache/faces.db` and cropped face thumbnails in `.cache/thumbs.db` (zero loose `.jpg` clutter).
+  - Learned face embeddings persist even if you remove a source folder.
+- **Dual-Format, Timestamp-Preserving Metadata Export:**
+  - Pure-Python XMP XML reader + ExifTool `-G1` merger supporting **Picasa / MWG (`XMP-mwg-rs:RegionInfo`)**, **Windows Live Photo Gallery / Windows People (`XMP-MP:RegionInfo`)**, and legacy `.picasa.ini` sidecar files.
+  - Batch ExifTool writer writes **both** `XMP-mwg-rs:RegionInfo` and `XMP-MP:RegionInfo` plus flat keywords (`XMP-dc:Subject`, `IPTC:Keywords`) in batches of ~150 files while strictly preserving non-person keywords and original file modification timestamps.
+  - Supports global, per-folder, per-person, and selected-photo saves.
+- **Interactive UI (`PyQt6`):**
+  - Hierarchical **All Photos** folder tree with **Include subfolders** toggle, **Missing Matches Only** checkbox, filter modes (*All Photos*, *Missing Matches*, *No Matches Yet*, *Has Any Faces*, *Fully Tagged*, *Has Unsaved Tags*), and filename search.
+  - `PhotoPreviewDialog` with `100%`–`800%` cursor-anchored scroll-wheel zoom, drag-to-pan, `48px` ranked candidate picker rows, `ClearOnClickLineEdit`, and manual face box drawing (excluded from AI cosine-similarity pools).
+
+</details>
+
+---
+
+## Additional Info
+
+### Configuration / Data Files
+By default, `.cache/faces.db` and `.cache/thumbs.db` are stored in the project root (or next to `AI Face Tagger.exe` when compiled). You can override the cache location with `--data-dir`:
+```bash
+python app/main.py --data-dir "/path/to/cache"
+```
+
+### Project Structure
+<details>
+<summary>Click to expand repository structure</summary>
 
 ```text
-├── install_windows.bat        # Windows setup (.venv + DirectML on Python 3.10 or --cuda)
-├── run_windows.bat            # Console-free Windows GUI launcher (pythonw.exe)
-├── install_linux.sh           # Linux setup (.venv + CUDA/ROCm/CPU)
-├── run_linux.sh               # Linux launcher
-├── requirements.txt           # Python dependencies
-├── .gitignore                 # Ignores .venv, data/, caches, and PyInstaller build outputs
-├── README.md                  # Documentation
-├── CHANGELOG.md               # Release history
-├── release/
-│   └── build_exe.bat          # Compiles standalone PhotoDuplicateFinder.exe
-└── app/
-    ├── assets/
-    │   ├── app_icon.ico       # Multi-resolution Windows app & EXE icon
-    │   └── app_icon.png       # High-res icon preview
-    ├── main.py                # Entry point (v1.0.0), CLI flags & frozen-EXE path handling
-    ├── ui_main.py             # PyQt6 UI (Duplicates tab, Date Photos tab, Settings)
-    ├── db.py                  # SQLite cache, action history & date-undo database
-    ├── indexer.py             # OpenCLIP engine (DirectML/CUDA/MPS/CPU) & QThread worker
-    ├── quality.py             # Image loading (incl. 16-bit TIFFs), EXIF & quality scoring
-    ├── matcher.py             # Cosine similarity clustering, ranking & AI-edit pairing
-    ├── dater.py               # Event date clustering, lossless EXIF & Windows SetFileTime
-    └── file_ops.py            # Safe quarantine/trash moves, Undo & CSV/JSON audit logs
+Photo - AI Face Tagger/
+├── app/
+│   ├── main.py                  # MainWindow, QThread workers & entry point
+│   ├── database.py              # SQLite faces.db & thumbs.db storage layer
+│   ├── face_engine.py           # InsightFace detection, clustering & suggestion engine
+│   ├── metadata_writer.py       # Pure-Python XMP reader + ExifTool batch writer
+│   ├── ui_widgets.py            # PyQt6 views, delegates, photo tagger & dialogs
+│   ├── icon.ico                 # Multi-resolution Windows app icon
+│   └── icon.png                 # App icon PNG
+├── releases/
+│   └── build_exe.bat            # PyInstaller Windows EXE builder (outputs into releases/)
+├── Install (Windows).bat        # Windows installer (.venv + GPU/CPU backend + ExifTool)
+├── Run (Windows).bat            # Windows launcher
+├── Install (Linux & macOS).sh   # Linux & macOS installer
+├── Run (Linux & macOS).sh       # Linux & macOS launcher
+├── requirements.txt
+├── CHANGELOG.md
+└── README.md
 ```
 
-## Setup & Usage
+</details>
 
-### Quick Start (Windows)
-
-1. Double-click **`install_windows.bat`** to create `.venv` and install all dependencies:
-   - Automatically prefers **64-bit Python 3.10** (via `py -3.10` if available) for lightweight **DirectML** GPU acceleration (`torch-directml`).
-   - Run `install_windows.bat --cuda` if you have an NVIDIA GPU and prefer CUDA PyTorch (works on Python 3.10+).
-2. Double-click **`run_windows.bat`** to launch the app without a console window.
-
-### Quick Start (Linux)
-
-1. Make the scripts executable and run the installer:
-   ```bash
-   chmod +x install_linux.sh run_linux.sh
-   ./install_linux.sh          # Auto-detects NVIDIA CUDA or falls back to CPU
-   # Optional: ./install_linux.sh --rocm   (AMD ROCm GPU)
-   # Optional: ./install_linux.sh --cpu    (Force CPU)
-   ```
-2. Launch the app:
-   ```bash
-   ./run_linux.sh
-   ```
-
-### Building a Standalone Windows EXE
-
-1. Ensure dependencies are installed via `install_windows.bat`.
-2. Double-click **`release\build_exe.bat`** to build `release\dist\PhotoDuplicateFinder\PhotoDuplicateFinder.exe` (windowed, with custom icon and bundled DirectML/OpenCLIP assets).
-   - Optional flags: `release\build_exe.bat --onefile` or `release\build_exe.bat --console`.
-
-### CLI Options
-
-```powershell
-# Windows
-run_windows.bat --version
-run_windows.bat --console
-run_windows.bat --folder "D:\Scanned_Slides\1978" --folder "D:\Scanned_Slides\1979" --db "D:\slide_index.sqlite3"
-```
-
-```bash
-# Linux
-./run_linux.sh --version
-./run_linux.sh --folder "/mnt/photos/1978" --db "/mnt/photos/slide_index.sqlite3"
-```
-
-## Keyboard Shortcuts (Duplicates Tab)
-
-| Shortcut | Action |
-| :--- | :--- |
-| `1` – `9` | Toggle **Keep** / **Remove** for candidate #1–#9 in the active group |
-| `B` | **Keep Best** (also preserves paired Original + AI Edit) |
-| `K` | **Keep All** |
-| `Enter` | **Next Group** (marks reviewed & advances) |
-| `[` / `]` | Previous / Next match group |
-| `0` | **Fit** (reset zoom on all candidates) |
-| Double-click image | Open **1:1 Full-Resolution Inspector** |
+See [CHANGELOG.md](CHANGELOG.md) for full release notes.
