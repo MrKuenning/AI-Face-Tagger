@@ -15,6 +15,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -285,6 +286,57 @@ def match_existing_regions_to_faces(
     return matched_faces
 
 
+def match_ignored_regions_to_faces(
+    detected_faces: Sequence[DetectedFace],
+    ignored_regions: Sequence[Tuple[float, float, float, float]],
+    img_width: int,
+    img_height: int,
+    iou_threshold: float = 0.25,
+) -> Set[int]:
+    """
+    Match private XMP-aifacetagger:IgnoredRegions normalized (x1, y1, x2, y2)
+    boxes to newly detected faces. Returns the set of detected_face indices
+    that should be automatically marked as ignored.
+    """
+    if not detected_faces or not ignored_regions or img_width <= 0 or img_height <= 0:
+        return set()
+
+    ign_px = []
+    for (x1, y1, x2, y2) in ignored_regions:
+        if max(x1, y1, x2, y2) <= 1.0001:
+            # Normalized (0-1) coordinates
+            ign_px.append((x1 * img_width, y1 * img_height, x2 * img_width, y2 * img_height))
+        else:
+            # Legacy raw pixel coordinates written by early builds
+            ign_px.append((x1, y1, x2, y2))
+    matched: Set[int] = set()
+    for f_idx, face in enumerate(detected_faces):
+        fx1, fy1, fx2, fy2 = face.bbox
+        fcx = (fx1 + fx2) * 0.5
+        fcy = (fy1 + fy2) * 0.5
+        f_area = max(1.0, (fx2 - fx1) * (fy2 - fy1))
+        for r_box in ign_px:
+            if compute_iou(face.bbox, r_box) >= iou_threshold:
+                matched.add(f_idx)
+                break
+            rx1, ry1, rx2, ry2 = r_box
+            rcx = (rx1 + rx2) * 0.5
+            rcy = (ry1 + ry2) * 0.5
+            ix1 = max(fx1, rx1)
+            iy1 = max(fy1, ry1)
+            ix2 = min(fx2, rx2)
+            iy2 = min(fy2, ry2)
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            r_area = max(1.0, (rx2 - rx1) * (ry2 - ry1))
+            overlap_min = inter / min(f_area, r_area)
+            face_in_r = (rx1 <= fcx <= rx2) and (ry1 <= fcy <= ry2)
+            r_in_face = (fx1 <= rcx <= fx2) and (fy1 <= rcy <= fy2)
+            if (face_in_r or r_in_face) and overlap_min >= 0.40:
+                matched.add(f_idx)
+                break
+    return matched
+
+
 # Keep os.add_dll_directory() handles alive for the lifetime of the process
 # (on Windows, Python removes the DLL directory as soon as the handle is GC'd!).
 _DLL_DIR_HANDLES: List = []
@@ -479,11 +531,18 @@ class FaceEngine:
         self.model_name = model_name
         self.det_size = det_size
         self._app = None
+        self._load_lock = threading.Lock()
         self.active_provider: str = "Not initialized"
 
     def ensure_loaded(self) -> None:
         if self._app is not None:
             return
+        with self._load_lock:
+            if self._app is not None:
+                return
+            self._ensure_loaded_locked()
+
+    def _ensure_loaded_locked(self) -> None:
 
         try:
             import onnxruntime as ort
@@ -532,10 +591,17 @@ class FaceEngine:
                     ],
                 )
                 app.prepare(ctx_id=0, det_size=self.det_size)
-                self._app = app
-                self.active_provider = "CUDA GPU"
-                logger.info("InsightFace loaded with CUDAExecutionProvider.")
-                return
+                provs = (
+                    app.det_model.session.get_providers()
+                    if hasattr(app, "det_model") and hasattr(app.det_model, "session")
+                    else []
+                )
+                if "CUDAExecutionProvider" in provs:
+                    self._app = app
+                    self.active_provider = "CUDA GPU"
+                    logger.info("InsightFace loaded with CUDAExecutionProvider.")
+                    return
+                logger.warning("CUDA session fell back to %s; trying next provider.", provs)
             except Exception as exc:
                 logger.warning("CUDA initialization failed, trying next provider: %s", exc)
 
@@ -551,10 +617,17 @@ class FaceEngine:
                     sess_options=dml_opts,
                 )
                 app.prepare(ctx_id=0, det_size=self.det_size)
-                self._app = app
-                self.active_provider = "DirectML GPU"
-                logger.info("InsightFace loaded with DmlExecutionProvider.")
-                return
+                provs = (
+                    app.det_model.session.get_providers()
+                    if hasattr(app, "det_model") and hasattr(app.det_model, "session")
+                    else []
+                )
+                if "DmlExecutionProvider" in provs:
+                    self._app = app
+                    self.active_provider = "DirectML GPU"
+                    logger.info("InsightFace loaded with DmlExecutionProvider.")
+                    return
+                logger.warning("DirectML session fell back to %s; falling back to CPU.", provs)
             except Exception as exc:
                 logger.warning("DirectML initialization failed, falling back to CPU: %s", exc)
 
@@ -707,54 +780,63 @@ class SuggestionEngine:
             if idx is not None:
                 rejected_by_person.setdefault(pid, []).append(idx)
 
-        # Process candidates in row batches so huge libraries (100k+ faces)
-        # never allocate multi-GB similarity matrices.
-        batch_size = 2048
+        # Pre-normalize each person's reference matrix once
+        prepared_people: List[Tuple[int, np.ndarray, int]] = []
         for person_id, conf_mat in confirmed_by_person.items():
             if conf_mat.size == 0:
                 continue
             p_norms = np.linalg.norm(conf_mat, axis=1, keepdims=True)
             p_norms = np.where(p_norms > 1e-12, p_norms, 1.0)
             C = (conf_mat / p_norms).astype(np.float32, copy=False)
-            C_T = C.T
-            m = C.shape[0]
+            prepared_people.append((person_id, C.T, C.shape[0]))
 
-            hybrid = np.empty(n_candidates, dtype=np.float32)
-            for start in range(0, n_candidates, batch_size):
-                end = min(n_candidates, start + batch_size)
-                sim_batch = U[start:end] @ C_T
+        # Candidate batch outer loop keeps U_batch hot in L2/L3 cache and
+        # prevents multi-GB allocations on 100k+ face libraries.
+        batch_size = 2048
+        for start in range(0, n_candidates, batch_size):
+            end = min(n_candidates, start + batch_size)
+            U_batch = U[start:end]
+            b_score = best_score[start:end]
+            b_person = best_person[start:end]
+
+            for person_id, C_T, m in prepared_people:
+                sim_batch = U_batch @ C_T
                 max_sim = np.max(sim_batch, axis=1)
                 if m == 1:
-                    hybrid[start:end] = max_sim
+                    hybrid = max_sim
                 elif m >= 5:
                     # Outlier-resistant scoring for well-known people (top-5 consensus)
                     top5_vals = np.partition(sim_batch, m - 5, axis=1)[:, -5:]
-                    hybrid[start:end] = 0.30 * max_sim + 0.70 * np.mean(top5_vals, axis=1)
-                elif m <= self.top_k:
-                    hybrid[start:end] = self.max_weight * max_sim + self.topk_weight * np.mean(
-                        sim_batch, axis=1
+                    hybrid = (0.30 * max_sim + 0.70 * np.mean(top5_vals, axis=1)).astype(
+                        np.float32, copy=False
                     )
+                elif m <= self.top_k:
+                    hybrid = (
+                        self.max_weight * max_sim + self.topk_weight * np.mean(sim_batch, axis=1)
+                    ).astype(np.float32, copy=False)
                 else:
                     top_k_vals = np.partition(sim_batch, m - self.top_k, axis=1)[:, -self.top_k :]
-                    hybrid[start:end] = self.max_weight * max_sim + self.topk_weight * np.mean(
-                        top_k_vals, axis=1
-                    )
+                    hybrid = (
+                        self.max_weight * max_sim + self.topk_weight * np.mean(top_k_vals, axis=1)
+                    ).astype(np.float32, copy=False)
 
-            # Exclude explicitly rejected faces for this person
-            rej_indices = rejected_by_person.get(person_id)
-            if rej_indices:
-                hybrid[rej_indices] = -2.0
+                rej_indices = rejected_by_person.get(person_id)
+                if rej_indices:
+                    local_rej = [r - start for r in rej_indices if start <= r < end]
+                    if local_rej:
+                        hybrid = hybrid.copy()
+                        hybrid[local_rej] = -2.0
 
-            better = (hybrid >= threshold) & (hybrid > best_score)
-            best_score = np.where(better, hybrid, best_score)
-            best_person = np.where(better, person_id, best_person)
+                better = (hybrid >= threshold) & (hybrid > b_score)
+                if np.any(better):
+                    b_score[better] = hybrid[better]
+                    b_person[better] = person_id
 
-        suggestions: Dict[int, Tuple[int, float]] = {}
-        for idx, fid in enumerate(candidate_face_ids):
-            pid = int(best_person[idx])
-            if pid >= 0:
-                suggestions[int(fid)] = (pid, float(best_score[idx]))
-        return suggestions
+        matched_indices = np.flatnonzero(best_person >= 0)
+        return {
+            int(candidate_face_ids[idx]): (int(best_person[idx]), float(best_score[idx]))
+            for idx in matched_indices
+        }
 
 
 class ClusteringEngine:
@@ -786,9 +868,11 @@ class ClusteringEngine:
         X = (embeddings / norms).astype(np.float32, copy=False)
 
         # For huge unassigned libraries (>12,000), AgglomerativeClustering's O(N^2)
-        # distance matrix would use too much RAM; switch to DBSCAN or greedy clustering.
+        # distance matrix would use too much RAM, and brute-force DBSCAN chains
+        # distinct people together. Use our fast preallocated centroid clusterer.
         if n > 12000 and method == "agglomerative":
-            method = "dbscan"
+            labels = self._numpy_greedy_cluster(X, distance_threshold=distance_threshold)
+            return {int(fid): int(lbl) for fid, lbl in zip(face_ids, labels)}
 
         try:
             if method == "dbscan":
@@ -825,34 +909,49 @@ class ClusteringEngine:
 
     @staticmethod
     def _numpy_greedy_cluster(X: np.ndarray, distance_threshold: float) -> np.ndarray:
-        """Fast centroid-based cosine clustering fallback if scikit-learn is unavailable."""
+        """
+        Fast preallocated centroid-based cosine clustering.
+        Uses a contiguous growing float32 buffer to avoid O(N^2) np.vstack copies.
+        """
         sim_threshold = 1.0 - distance_threshold
-        centroids: List[np.ndarray] = []
-        counts: List[int] = []
-        labels = np.empty(X.shape[0], dtype=np.int32)
+        n, dim = X.shape
+        cap = min(max(256, n // 8), n)
+        c_mat = np.empty((cap, dim), dtype=np.float32)
+        counts = np.zeros(cap, dtype=np.int32)
+        n_clusters = 0
+        labels = np.empty(n, dtype=np.int32)
 
-        for i in range(X.shape[0]):
+        for i in range(n):
             vec = X[i]
-            if not centroids:
-                centroids.append(vec.copy())
-                counts.append(1)
+            if n_clusters == 0:
+                c_mat[0] = vec
+                counts[0] = 1
                 labels[i] = 0
+                n_clusters = 1
                 continue
 
-            c_mat = np.vstack(centroids)
-            sims = c_mat @ vec
+            sims = c_mat[:n_clusters] @ vec
             best_c = int(np.argmax(sims))
             if float(sims[best_c]) >= sim_threshold:
                 labels[i] = best_c
-                cnt = counts[best_c]
-                new_c = (centroids[best_c] * cnt + vec) / (cnt + 1)
+                cnt = int(counts[best_c])
+                new_c = (c_mat[best_c] * cnt + vec) / (cnt + 1)
                 norm = float(np.linalg.norm(new_c))
-                centroids[best_c] = new_c / norm if norm > 1e-12 else new_c
+                c_mat[best_c] = new_c / norm if norm > 1e-12 else new_c
                 counts[best_c] = cnt + 1
             else:
-                new_id = len(centroids)
-                centroids.append(vec.copy())
-                counts.append(1)
-                labels[i] = new_id
+                if n_clusters >= cap:
+                    new_cap = min(n, cap * 2)
+                    new_mat = np.empty((new_cap, dim), dtype=np.float32)
+                    new_mat[:n_clusters] = c_mat[:n_clusters]
+                    new_counts = np.zeros(new_cap, dtype=np.int32)
+                    new_counts[:n_clusters] = counts[:n_clusters]
+                    c_mat = new_mat
+                    counts = new_counts
+                    cap = new_cap
+                c_mat[n_clusters] = vec
+                counts[n_clusters] = 1
+                labels[i] = n_clusters
+                n_clusters += 1
 
         return labels

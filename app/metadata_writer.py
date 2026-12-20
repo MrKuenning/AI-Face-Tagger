@@ -38,12 +38,18 @@ class ExistingPhotoMetadata:
     keywords: List[str] = field(default_factory=list)
     people: List[str] = field(default_factory=list)
     raw_keywords: List[str] = field(default_factory=list)
+    has_mwg_regions: bool = False
+    has_mp_regions: bool = False
+    ignored_regions: List[Tuple[float, float, float, float]] = field(default_factory=list)
+    ignore_untagged: bool = False
 
 
 @dataclass
 class PhotoWriteTask:
     photo: PhotoRecord
     confirmed_faces: List[FaceRecord]
+    ignored_faces: List[FaceRecord] = field(default_factory=list)
+    ignore_untagged: bool = False
 
 
 @dataclass
@@ -92,6 +98,43 @@ def find_exiftool(custom_path: Optional[str] = None) -> Optional[str]:
     return None
 
 
+def get_exiftool_config_path() -> Optional[str]:
+    """Return path to the bundled ExifTool config defining XMP-aifacetagger."""
+    candidates = [
+        Path(__file__).resolve().parent / "aifacetagger.exiftool.config",
+    ]
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        candidates.insert(0, Path(sys._MEIPASS) / "aifacetagger.exiftool.config")
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _parse_ignored_region_str(raw: str) -> Optional[Tuple[float, float, float, float]]:
+    """
+    Parse 'x1,y1,x2,y2' into a validated 4-tuple. Current files store normalized
+    (0-1) coordinates; files written by early builds stored raw pixel coordinates,
+    which are kept as-is (values > 1) and resolved against the image size on scan.
+    """
+    parts = [p.strip() for p in str(raw).split(",")]
+    if len(parts) != 4:
+        return None
+    try:
+        x1, y1, x2, y2 = (float(p) for p in parts)
+    except ValueError:
+        return None
+    if min(x1, y1, x2, y2) < 0.0 or x2 <= x1 or y2 <= y1:
+        return None
+    return (x1, y1, x2, y2)
+
+
+def _parse_bool_flag(val) -> bool:
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().lower() in ("true", "1", "yes")
+
+
 def _ensure_list(val) -> List[str]:
     if val is None:
         return []
@@ -115,13 +158,18 @@ def _local_tag(tag: str) -> str:
 
 
 def _get_attr_or_child(elem: ET.Element, name: str) -> str:
-    """Read a value from either an XML attribute or a direct child element."""
-    for k, v in elem.attrib.items():
-        if _local_tag(k) == name and v and v.strip():
-            return v.strip()
+    """Read a value from an XML attribute, direct child, or <rdf:Description> child."""
+    targets = [elem]
     for child in elem:
-        if _local_tag(child.tag) == name and child.text and child.text.strip():
-            return child.text.strip()
+        if _local_tag(child.tag) == "Description":
+            targets.append(child)
+    for t in targets:
+        for k, v in t.attrib.items():
+            if _local_tag(k) == name and v and v.strip():
+                return v.strip()
+        for child in t:
+            if _local_tag(child.tag) == name and child.text and child.text.strip():
+                return child.text.strip()
     return ""
 
 
@@ -129,6 +177,11 @@ def _find_child(elem: ET.Element, name: str) -> Optional[ET.Element]:
     for child in elem:
         if _local_tag(child.tag) == name:
             return child
+    for child in elem:
+        if _local_tag(child.tag) == "Description":
+            for grand in child:
+                if _local_tag(grand.tag) == name:
+                    return grand
     return None
 
 
@@ -176,6 +229,7 @@ def parse_xmp_xml_metadata(xmp_bytes: bytes) -> ExistingPhotoMetadata:
                         rw = float(_get_attr_or_child(area_el, "w") or 0.0)
                         rh = float(_get_attr_or_child(area_el, "h") or 0.0)
                         if rw > 0.0 and rh > 0.0:
+                            meta.has_mwg_regions = True
                             meta.regions.append(
                                 ExistingFaceRegion(name=name, cx=cx, cy=cy, w=rw, h=rh)
                             )
@@ -191,6 +245,7 @@ def parse_xmp_xml_metadata(xmp_bytes: bytes) -> ExistingPhotoMetadata:
                 name = _get_attr_or_child(li, "PersonDisplayName")
                 if not name:
                     continue
+                meta.has_mp_regions = True
                 region_names.append(name)
                 rect_str = _get_attr_or_child(li, "Rectangle")
                 if rect_str:
@@ -218,6 +273,22 @@ def parse_xmp_xml_metadata(xmp_bytes: bytes) -> ExistingPhotoMetadata:
             for li in elem.iter():
                 if _local_tag(li.tag) == "li" and li.text and li.text.strip():
                     subjects.append(li.text.strip())
+
+        # 4) Private AI Face Tagger ignored regions & photo-level ignore flag
+        elif ltag == "IgnoredRegions":
+            for li in elem.iter():
+                if _local_tag(li.tag) == "li" and li.text:
+                    box = _parse_ignored_region_str(li.text)
+                    if box is not None:
+                        meta.ignored_regions.append(box)
+        elif ltag == "IgnoreUntagged":
+            if elem.text and _parse_bool_flag(elem.text):
+                meta.ignore_untagged = True
+        else:
+            # Also check attributes on <rdf:Description aifacetagger:IgnoreUntagged="True">
+            for k, v in elem.attrib.items():
+                if _local_tag(k) == "IgnoreUntagged" and _parse_bool_flag(v):
+                    meta.ignore_untagged = True
 
     # Deduplicate regions (e.g. when both MWG and WLPG store the same face)
     deduped: List[ExistingFaceRegion] = []
@@ -335,7 +406,7 @@ def read_picasa_ini_regions(photo_paths: Sequence[str]) -> Dict[str, List[Existi
         if ini_path is None:
             continue
 
-        parser = configparser.ConfigParser(interpolation=None)
+        parser = configparser.ConfigParser(interpolation=None, strict=False)
         parser.optionxform = str  # preserve case
         try:
             with open(ini_path, "r", encoding="utf-8-sig", errors="replace") as fh:
@@ -395,19 +466,29 @@ def read_existing_metadata_batch(
     if total == 0:
         return results
 
-    # 1) Always run pure-Python XMP reader + .picasa.ini reader (works even without ExifTool)
+    # 1) Read legacy .picasa.ini sidecars (fast, folder-level)
     picasa_ini_map = read_picasa_ini_regions(photo_paths)
-    for idx, p in enumerate(photo_paths):
-        if cancel_check and cancel_check():
-            return results
-        norm_p = os.path.normpath(os.path.abspath(p))
-        xmp_meta = read_xmp_xml_from_file(norm_p)
-        if xmp_meta is not None and (
-            xmp_meta.regions or xmp_meta.keywords or xmp_meta.people or xmp_meta.raw_keywords
-        ):
-            results[norm_p] = xmp_meta
-
     exe = find_exiftool(exiftool_path)
+
+    # 2) Only run pure-Python 128 KB XMP header scan when ExifTool is NOT available
+    # (avoids double-reading every file on 170k+ libraries when ExifTool is present)
+    if not exe:
+        for p in photo_paths:
+            if cancel_check and cancel_check():
+                return results
+            norm_p = os.path.normpath(os.path.abspath(p))
+            xmp_meta = read_xmp_xml_from_file(norm_p)
+            if xmp_meta is not None and (
+                xmp_meta.regions
+                or xmp_meta.keywords
+                or xmp_meta.people
+                or xmp_meta.raw_keywords
+                or xmp_meta.ignored_regions
+                or xmp_meta.ignore_untagged
+            ):
+                results[norm_p] = xmp_meta
+
+    cfg_path = get_exiftool_config_path()
     if exe:
         for start in range(0, total, chunk_size):
             if cancel_check and cancel_check():
@@ -442,11 +523,17 @@ def read_existing_metadata_batch(
                     tf.write("-XMP-MP:RegionInfoMP\n")
                     tf.write("-XMP-dc:Subject\n")
                     tf.write("-IPTC:Keywords\n")
+                    tf.write("-XMP-aifacetagger:IgnoredRegions\n")
+                    tf.write("-XMP-aifacetagger:IgnoreUntagged\n")
                     for p in chunk:
                         tf.write(f"{p}\n")
 
+                cmd = [exe]
+                if cfg_path:
+                    cmd.extend(["-config", cfg_path])
+                cmd.extend(["-@", argfile_path])
                 proc = subprocess.run(
-                    [exe, "-@", argfile_path],
+                    cmd,
                     **_subprocess_kwargs(),
                 )
                 if not proc.stdout.strip():
@@ -491,6 +578,7 @@ def read_existing_metadata_batch(
                                 rw = float(area.get("W", 0.0))
                                 rh = float(area.get("H", 0.0))
                                 if rw > 0.0 and rh > 0.0:
+                                    meta.has_mwg_regions = True
                                     k = (name.lower(), int(round(cx * 20)), int(round(cy * 20)))
                                     if k not in existing_keys:
                                         existing_keys.add(k)
@@ -507,6 +595,8 @@ def read_existing_metadata_batch(
                         or entry.get("XMP-MP:RegionInfo")
                     )
                     mp_regions, mp_names = parse_microsoft_mp_regions(mp_info)
+                    if mp_regions or mp_names:
+                        meta.has_mp_regions = True
                     region_names.extend(mp_names)
                     for mr in mp_regions:
                         k = (mr.name.lower(), int(round(mr.cx * 20)), int(round(mr.cy * 20)))
@@ -529,6 +619,34 @@ def read_existing_metadata_batch(
                             seen_lower.add(low)
                             merged_kw.append(kw)
 
+                    # Parse private AI Face Tagger ignored regions & photo-level flag
+                    raw_ign = _ensure_list(
+                        entry.get("XMP-aifacetagger:IgnoredRegions")
+                        or entry.get("IgnoredRegions")
+                    )
+                    if raw_ign:
+                        seen_ign = {
+                            (int(round(b[0] * 50)), int(round(b[1] * 50)), int(round(b[2] * 50)), int(round(b[3] * 50)))
+                            for b in meta.ignored_regions
+                        }
+                        for rs in raw_ign:
+                            box = _parse_ignored_region_str(rs)
+                            if box is not None:
+                                bk = (
+                                    int(round(box[0] * 50)),
+                                    int(round(box[1] * 50)),
+                                    int(round(box[2] * 50)),
+                                    int(round(box[3] * 50)),
+                                )
+                                if bk not in seen_ign:
+                                    seen_ign.add(bk)
+                                    meta.ignored_regions.append(box)
+                    if _parse_bool_flag(
+                        entry.get("XMP-aifacetagger:IgnoreUntagged")
+                        or entry.get("IgnoreUntagged")
+                    ):
+                        meta.ignore_untagged = True
+
                     # Keep full raw_keywords for cleanup tools, and non-person keywords for merging
                     region_names_lower = {n.lower() for n in region_names}
                     meta.people = list(dict.fromkeys(region_names))
@@ -536,7 +654,14 @@ def read_existing_metadata_batch(
                     meta.keywords = [
                         kw for kw in merged_kw if kw.lower() not in region_names_lower
                     ]
-                    if meta.regions or meta.keywords or meta.people or meta.raw_keywords:
+                    if (
+                        meta.regions
+                        or meta.keywords
+                        or meta.people
+                        or meta.raw_keywords
+                        or meta.ignored_regions
+                        or meta.ignore_untagged
+                    ):
                         results[norm_src] = meta
             except Exception as exc:
                 logger.warning("Failed to read existing metadata chunk via ExifTool: %s", exc)
@@ -562,10 +687,26 @@ def read_existing_metadata_batch(
     return results
 
 
+def _sanitize_arg_value(value: str) -> str:
+    """Strip CR/LF so values never split across lines in an ExifTool -@ argfile."""
+    return value.replace("\r", " ").replace("\n", " ").strip()
+
+
+def _parse_numbered_ready_blocks(output: str) -> Dict[int, str]:
+    """Parse ExifTool -execute{idx} output into {idx: block_text} safely."""
+    blocks: Dict[int, str] = {}
+    pos = 0
+    for m in re.finditer(r"\{ready(\d+)\}", output):
+        idx = int(m.group(1))
+        blocks[idx] = output[pos : m.start()]
+        pos = m.end()
+    return blocks
+
+
 def _escape_struct_value(value: str) -> str:
     """Escape special characters for ExifTool struct string values."""
     # In ExifTool struct syntax, '|' escapes '|', ',', '}', ']', '='
-    out = value.replace("|", "||")
+    out = _sanitize_arg_value(value).replace("|", "||")
     for ch in (",", "}", "]", "=", "{", "["):
         out = out.replace(ch, f"|{ch}")
     return out
@@ -699,6 +840,8 @@ def build_photo_exiftool_args(
     write_mwg_regions: bool = True,
     write_mp_regions: bool = True,
     write_keywords: bool = True,
+    write_ignored_metadata: bool = True,
+    exec_index: Optional[int] = None,
 ) -> List[str]:
     """Build the ExifTool argument lines for a single photo."""
     photo = task.photo
@@ -731,10 +874,32 @@ def build_photo_exiftool_args(
         args.append("-XMP-dc:Subject=")
         args.append("-IPTC:Keywords=")
         for kw in merged_keywords:
-            args.append(f"-XMP-dc:Subject+={kw}")
-            args.append(f"-IPTC:Keywords+={kw}")
+            safe_kw = _sanitize_arg_value(kw)
+            if safe_kw:
+                args.append(f"-XMP-dc:Subject+={safe_kw}")
+                args.append(f"-IPTC:Keywords+={safe_kw}")
+    if write_ignored_metadata:
+        args.append("-XMP-aifacetagger:IgnoredRegions=")
+        args.append("-XMP-aifacetagger:IgnoreUntagged=")
+        w_img = float(photo.width)
+        h_img = float(photo.height)
+        if w_img > 0 and h_img > 0:
+            for f in task.ignored_faces:
+                if f.status != "ignored":
+                    continue
+                nx1 = max(0.0, min(1.0, f.bbox_x1 / w_img))
+                ny1 = max(0.0, min(1.0, f.bbox_y1 / h_img))
+                nx2 = max(0.0, min(1.0, f.bbox_x2 / w_img))
+                ny2 = max(0.0, min(1.0, f.bbox_y2 / h_img))
+                if nx2 > nx1 and ny2 > ny1:
+                    args.append(
+                        f"-XMP-aifacetagger:IgnoredRegions+="
+                        f"{nx1:.5f},{ny1:.5f},{nx2:.5f},{ny2:.5f}"
+                    )
+        if task.ignore_untagged:
+            args.append("-XMP-aifacetagger:IgnoreUntagged=True")
     args.append(photo.path)
-    args.append("-execute")
+    args.append(f"-execute{exec_index}" if exec_index is not None else "-execute")
     return args
 
 
@@ -747,6 +912,7 @@ def write_metadata_batch(
     write_mwg_regions: bool = True,
     write_mp_regions: bool = True,
     write_keywords: bool = True,
+    write_ignored_metadata: bool = True,
 ) -> BatchWriteResult:
     """
     Write MWG Face Regions, Windows People (XMP-MP) Regions, and/or flat keywords
@@ -764,6 +930,9 @@ def write_metadata_batch(
             "ExifTool executable was not found. Please install ExifTool and add it "
             "to your system PATH (see README.md for instructions)."
         )
+
+    cfg_path = get_exiftool_config_path() if write_ignored_metadata else None
+    effective_write_ignored = bool(write_ignored_metadata and cfg_path)
 
     processed = 0
     for start in range(0, total, chunk_size):
@@ -808,6 +977,7 @@ def write_metadata_batch(
             )
 
         argfile_path = None
+        handled_in_chunk = 0
         try:
             with tempfile.NamedTemporaryFile(
                 mode="w",
@@ -816,12 +986,14 @@ def write_metadata_batch(
                 delete=False,
             ) as tf:
                 argfile_path = tf.name
-                for task in valid_chunk:
+                for idx, task in enumerate(valid_chunk):
                     for line in build_photo_exiftool_args(
                         task,
                         write_mwg_regions=write_mwg_regions,
                         write_mp_regions=write_mp_regions,
                         write_keywords=write_keywords,
+                        write_ignored_metadata=effective_write_ignored,
+                        exec_index=idx,
                     ):
                         tf.write(f"{line}\n")
                 tf.write("-stay_open\n")
@@ -829,18 +1001,21 @@ def write_metadata_batch(
 
             run_kw = _subprocess_kwargs()
             run_kw["stderr"] = subprocess.STDOUT
+            cmd = [exe]
+            if cfg_path:
+                cmd.extend(["-config", cfg_path])
+            cmd.extend(["-stay_open", "True", "-@", argfile_path])
             proc = subprocess.run(
-                [exe, "-stay_open", "True", "-@", argfile_path],
+                cmd,
                 **run_kw,
             )
 
-            # Parse per-command outputs (stdout + stderr merged) separated by "{ready}"
-            stdout_blocks = proc.stdout.split("{ready}")
-            stderr_text = ""
+            # Parse numbered "{ready{idx}}" blocks so output can never shift out of alignment
+            stdout_blocks = _parse_numbered_ready_blocks(proc.stdout)
 
             for idx, task in enumerate(valid_chunk):
                 p = task.photo.path
-                block = stdout_blocks[idx] if idx < len(stdout_blocks) else ""
+                block = stdout_blocks.get(idx, "")
                 # Strictly verify and restore original filesystem timestamps
                 atime_ns, mtime_ns = orig_times[p]
                 try:
@@ -852,6 +1027,7 @@ def write_metadata_batch(
                     new_mtime = cur_st.st_mtime
                 except OSError as exc:
                     result.failed.append((p, f"Timestamp verification failed: {exc}"))
+                    handled_in_chunk += 1
                     processed += 1
                     continue
 
@@ -865,13 +1041,14 @@ def write_metadata_batch(
                     )
                     result.succeeded.append((task.photo.id, new_size, new_mtime, confirmed_people))
                 else:
-                    err_detail = block.strip() or stderr_text or "ExifTool reported an error"
+                    err_detail = block.strip() or "ExifTool reported an error"
                     result.failed.append((p, err_detail))
 
+                handled_in_chunk += 1
                 processed += 1
 
         except Exception as exc:
-            for task in valid_chunk:
+            for task in valid_chunk[handled_in_chunk:]:
                 result.failed.append((task.photo.path, str(exc)))
                 processed += 1
         finally:
@@ -947,6 +1124,9 @@ def strip_person_keywords_batch(
             "to your system PATH (see README.md for instructions)."
         )
 
+    cfg_path = get_exiftool_config_path() if write_ignored_metadata else None
+    effective_write_ignored = bool(write_ignored_metadata and cfg_path)
+
     processed = 0
     for start in range(0, total, chunk_size):
         if cancel_check and cancel_check():
@@ -977,7 +1157,10 @@ def strip_person_keywords_batch(
             [p for _, p, _ in existing_entries],
             exiftool_path=exe,
             chunk_size=chunk_size,
+            cancel_check=cancel_check,
         )
+        if cancel_check and cancel_check():
+            break
 
         to_write: List[Tuple[int, str, List[str]]] = []
         for pid, ppath, db_names in existing_entries:
@@ -1030,6 +1213,7 @@ def strip_person_keywords_batch(
             )
 
         argfile_path = None
+        handled_in_chunk = 0
         try:
             with tempfile.NamedTemporaryFile(
                 mode="w",
@@ -1038,7 +1222,7 @@ def strip_person_keywords_batch(
                 delete=False,
             ) as tf:
                 argfile_path = tf.name
-                for _, ppath, remaining in valid_write:
+                for idx, (_, ppath, remaining) in enumerate(valid_write):
                     tf.write("-m\n")
                     tf.write("-charset\n")
                     tf.write("filename=utf8\n")
@@ -1049,10 +1233,12 @@ def strip_person_keywords_batch(
                     tf.write("-XMP-dc:Subject=\n")
                     tf.write("-IPTC:Keywords=\n")
                     for kw in remaining:
-                        tf.write(f"-XMP-dc:Subject+={kw}\n")
-                        tf.write(f"-IPTC:Keywords+={kw}\n")
+                        safe_kw = _sanitize_arg_value(kw)
+                        if safe_kw:
+                            tf.write(f"-XMP-dc:Subject+={safe_kw}\n")
+                            tf.write(f"-IPTC:Keywords+={safe_kw}\n")
                     tf.write(f"{ppath}\n")
-                    tf.write("-execute\n")
+                    tf.write(f"-execute{idx}\n")
                 tf.write("-stay_open\n")
                 tf.write("False\n")
 
@@ -1062,11 +1248,10 @@ def strip_person_keywords_batch(
                 [exe, "-stay_open", "True", "-@", argfile_path],
                 **run_kw,
             )
-            stdout_blocks = proc.stdout.split("{ready}")
-            stderr_text = ""
+            stdout_blocks = _parse_numbered_ready_blocks(proc.stdout)
 
             for idx, (pid, ppath, remaining) in enumerate(valid_write):
-                block = stdout_blocks[idx] if idx < len(stdout_blocks) else ""
+                block = stdout_blocks.get(idx, "")
                 atime_ns, mtime_ns = orig_times[ppath]
                 try:
                     cur_st = os.stat(ppath)
@@ -1077,17 +1262,19 @@ def strip_person_keywords_batch(
                     new_mtime = cur_st.st_mtime
                 except OSError as exc:
                     result.failed.append((ppath, f"Timestamp verification failed: {exc}"))
+                    handled_in_chunk += 1
                     processed += 1
                     continue
 
                 if "1 image files updated" in block or "1 image files unchanged" in block:
                     result.cleaned.append((pid, new_size, new_mtime, remaining))
                 else:
-                    err_detail = block.strip() or stderr_text or "ExifTool reported an error"
+                    err_detail = block.strip() or "ExifTool reported an error"
                     result.failed.append((ppath, err_detail))
+                handled_in_chunk += 1
                 processed += 1
         except Exception as exc:
-            for _, ppath, _ in valid_write:
+            for _, ppath, _ in valid_write[handled_in_chunk:]:
                 result.failed.append((ppath, str(exc)))
                 processed += 1
         finally:
@@ -1099,5 +1286,140 @@ def strip_person_keywords_batch(
 
         if progress_cb:
             progress_cb(processed, total, f"Processed {processed}/{total} photos...")
+
+    return result
+
+
+@dataclass
+class UpgradeTagsResult:
+    upgraded: List[Tuple[int, int, float, List[str]]] = field(default_factory=list)
+    skipped: int = 0
+    failed: List[Tuple[str, str]] = field(default_factory=list)
+
+
+def photo_needs_tag_upgrade(
+    meta: Optional[ExistingPhotoMetadata],
+    want_mwg: bool = True,
+    want_mp: bool = True,
+) -> bool:
+    """Return True if the photo is missing at least one requested face-region format."""
+    if meta is None:
+        return bool(want_mwg or want_mp)
+    if want_mwg and not meta.has_mwg_regions:
+        return True
+    if want_mp and not meta.has_mp_regions:
+        return True
+    return False
+
+
+def upgrade_dual_face_tags_batch(
+    tasks: Sequence[PhotoWriteTask],
+    exiftool_path: Optional[str] = None,
+    chunk_size: int = 150,
+    progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    write_mwg_regions: bool = True,
+    write_mp_regions: bool = True,
+    write_keywords: bool = False,
+) -> UpgradeTagsResult:
+    """
+    Inspect confirmed photos on disk and upgrade any photo that is missing
+    Picasa/MWG (XMP-mwg-rs:RegionInfo) or Windows People/WLPG (XMP-MP:RegionInfoMP)
+    so every tagged photo has both formats, while skipping photos that already
+    have both and strictly preserving original file modification timestamps.
+    """
+    result = UpgradeTagsResult()
+    total = len(tasks)
+    if total == 0:
+        return result
+
+    exe = find_exiftool(exiftool_path)
+    if not exe:
+        raise FileNotFoundError(
+            "ExifTool executable was not found. Please install ExifTool and add it "
+            "to your system PATH (see README.md for instructions)."
+        )
+
+    cfg_path = get_exiftool_config_path() if write_ignored_metadata else None
+    effective_write_ignored = bool(write_ignored_metadata and cfg_path)
+
+    processed = 0
+    for start in range(0, total, chunk_size):
+        if cancel_check and cancel_check():
+            break
+
+        chunk = tasks[start : start + chunk_size]
+        existing_tasks: List[PhotoWriteTask] = []
+        for task in chunk:
+            if not os.path.isfile(task.photo.path):
+                result.skipped += 1
+                processed += 1
+                continue
+            existing_tasks.append(task)
+
+        if not existing_tasks:
+            if progress_cb:
+                progress_cb(processed, total, f"Checked {processed:,}/{total:,} photos...")
+            continue
+
+        if progress_cb:
+            progress_cb(
+                processed,
+                total,
+                f"Checking tag formats ({start + 1:,}-{min(total, start + len(chunk)):,} of {total:,})...",
+            )
+
+        fresh_meta = read_existing_metadata_batch(
+            [t.photo.path for t in existing_tasks],
+            exiftool_path=exe,
+            chunk_size=chunk_size,
+            cancel_check=cancel_check,
+        )
+        if cancel_check and cancel_check():
+            break
+
+        to_upgrade: List[PhotoWriteTask] = []
+        for task in existing_tasks:
+            norm_p = os.path.normpath(os.path.abspath(task.photo.path))
+            meta = fresh_meta.get(norm_p)
+            if not photo_needs_tag_upgrade(
+                meta, want_mwg=write_mwg_regions, want_mp=write_mp_regions
+            ):
+                result.skipped += 1
+                processed += 1
+                continue
+            to_upgrade.append(task)
+
+        if not to_upgrade:
+            if progress_cb:
+                progress_cb(processed, total, f"Checked {processed:,}/{total:,} photos...")
+            continue
+
+        if progress_cb:
+            progress_cb(
+                processed,
+                total,
+                f"Upgrading {len(to_upgrade)} photo(s) ({processed:,}/{total:,})...",
+            )
+
+        batch_res = write_metadata_batch(
+            to_upgrade,
+            exiftool_path=exe,
+            chunk_size=chunk_size,
+            cancel_check=cancel_check,
+            write_mwg_regions=write_mwg_regions,
+            write_mp_regions=write_mp_regions,
+            write_keywords=write_keywords,
+        )
+        result.upgraded.extend(batch_res.succeeded)
+        result.failed.extend(batch_res.failed)
+        processed += len(to_upgrade)
+
+        if progress_cb:
+            progress_cb(
+                processed,
+                total,
+                f"Upgraded {len(result.upgraded):,} photo(s) ({processed:,}/{total:,} checked)...",
+            )
 
     return result

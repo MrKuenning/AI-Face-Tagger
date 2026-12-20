@@ -12,6 +12,7 @@ import faulthandler
 import logging
 from logging.handlers import RotatingFileHandler
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -19,7 +20,9 @@ import threading
 import time
 import traceback
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence
+
+import numpy as np
 
 # Keep Windows DLL directory handles alive & pre-import onnxruntime BEFORE PyQt6.
 _EARLY_DLL_HANDLES: List = []
@@ -48,6 +51,7 @@ from PyQt6.QtCore import Qt, QtMsgType, QThread, QTimer, pyqtSignal, qInstallMes
 from PyQt6.QtGui import QAction, QDragEnterEvent, QDropEvent, QIcon
 from PyQt6.QtWidgets import (
     QApplication,
+    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QInputDialog,
@@ -84,14 +88,18 @@ from face_engine import (
     load_image_for_detection,
     make_face_thumbnail_key,
     match_existing_regions_to_faces,
+    match_ignored_regions_to_faces,
 )
 from metadata_writer import (
     BatchWriteResult,
     KeywordCleanupResult,
     PhotoWriteTask,
+    UpgradeTagsResult,
     find_exiftool,
+    get_exiftool_config_path,
     read_existing_metadata_batch,
     strip_person_keywords_batch,
+    upgrade_dual_face_tags_batch,
     write_metadata_batch,
 )
 from ui_widgets import (
@@ -102,6 +110,8 @@ from ui_widgets import (
     FolderFilterPanel,
     FoldersDialog,
     MergePeopleDialog,
+    PendingTasksDialog,
+    PeopleGridWidget,
     PeopleSidebarWidget,
     PersonDetailWidget,
     PhotoTaggerWidget,
@@ -350,14 +360,21 @@ class ScanWorker(QThread):
 
                             meta = existing_meta.get(photo_path)
                             matched_names = {}
+                            ignored_indices: set[int] = set()
+                            meta_ignore_untagged = False
                             existing_kw: List[str] = []
                             existing_ppl: List[str] = []
                             if meta is not None:
                                 existing_kw = meta.keywords
                                 existing_ppl = meta.people
+                                meta_ignore_untagged = bool(meta.ignore_untagged)
                                 if meta.regions and detected_full:
                                     matched_names = match_existing_regions_to_faces(
                                         detected_full, meta.regions, width, height
+                                    )
+                                if meta.ignored_regions and detected_full:
+                                    ignored_indices = match_ignored_regions_to_faces(
+                                        detected_full, meta.ignored_regions, width, height
                                     )
 
                             faces_payload = []
@@ -368,17 +385,22 @@ class ScanWorker(QThread):
                                 jpeg_bytes = encode_face_thumbnail_jpeg(img_bgr, det_raw.bbox)
                                 if jpeg_bytes:
                                     chunk_thumbs.append((thumb_key, jpeg_bytes))
+                                pname = matched_names.get(f_idx)
+                                is_ignored = (not pname) and (
+                                    meta_ignore_untagged or (f_idx in ignored_indices)
+                                )
                                 faces_payload.append(
                                     {
                                         "bbox": det_full.bbox,
                                         "det_score": det_full.det_score,
                                         "thumbnail_path": thumb_key,
                                         "embedding": det_full.embedding,
-                                        "person_name": matched_names.get(f_idx),
+                                        "person_name": pname,
+                                        "ignored": is_ignored,
                                     }
                                 )
 
-                            self.db.upsert_photo_with_faces(
+                            scanned_photo_id = self.db.upsert_photo_with_faces(
                                 path=photo_path,
                                 file_size=file_size,
                                 mtime=mtime,
@@ -389,6 +411,18 @@ class ScanWorker(QThread):
                                 faces_data=faces_payload,
                                 dirty=False,
                             )
+                            # If the file already carries up-to-date (normalized) ignore
+                            # markers, remember that so "Write Existing Ignored Faces"
+                            # doesn't rewrite it. Legacy pixel-coordinate markers are left
+                            # unrecorded so they get upgraded on the next write.
+                            if meta is not None and (
+                                meta.ignored_regions or meta.ignore_untagged
+                            ):
+                                legacy_px = any(
+                                    max(b) > 1.0001 for b in meta.ignored_regions
+                                )
+                                if not legacy_px:
+                                    self.db.record_ignored_signatures([scanned_photo_id])
                             scanned_count += 1
                             total_faces_found += len(faces_payload)
 
@@ -471,6 +505,7 @@ class MetadataWriteWorker(QThread):
         write_mwg_regions: bool = True,
         write_mp_regions: bool = True,
         write_keywords: bool = True,
+        write_ignored_metadata: bool = True,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -481,6 +516,7 @@ class MetadataWriteWorker(QThread):
         self.write_mwg_regions = bool(write_mwg_regions)
         self.write_mp_regions = bool(write_mp_regions)
         self.write_keywords = bool(write_keywords)
+        self.write_ignored_metadata = bool(write_ignored_metadata)
         self._cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -495,8 +531,22 @@ class MetadataWriteWorker(QThread):
             )
             tasks: List[PhotoWriteTask] = []
             for photo in dirty_photos:
-                confirmed = self.db.get_confirmed_faces_for_photo(photo.id)
-                tasks.append(PhotoWriteTask(photo=photo, confirmed_faces=confirmed))
+                all_faces = self.db.get_faces_for_photo(photo.id)
+                confirmed = [
+                    f for f in all_faces if f.status == "confirmed" and f.person_name
+                ]
+                ignored = [f for f in all_faces if f.status == "ignored"]
+                has_untagged = any(
+                    f.status in ("unassigned", "suggested") for f in all_faces
+                )
+                tasks.append(
+                    PhotoWriteTask(
+                        photo=photo,
+                        confirmed_faces=confirmed,
+                        ignored_faces=ignored,
+                        ignore_untagged=bool(ignored) and not has_untagged,
+                    )
+                )
 
             result: BatchWriteResult = write_metadata_batch(
                 tasks,
@@ -507,10 +557,13 @@ class MetadataWriteWorker(QThread):
                 write_mwg_regions=self.write_mwg_regions,
                 write_mp_regions=self.write_mp_regions,
                 write_keywords=self.write_keywords,
+                write_ignored_metadata=self.write_ignored_metadata,
             )
 
             if result.succeeded:
                 self.db.mark_photos_clean(result.succeeded)
+                if self.write_ignored_metadata and get_exiftool_config_path():
+                    self.db.record_ignored_signatures([u[0] for u in result.succeeded])
 
             self.finished_result.emit(result)
         except Exception as exc:
@@ -556,6 +609,61 @@ class KeywordCleanupWorker(QThread):
             self.finished_result.emit(result)
         except Exception as exc:
             logger.exception("KeywordCleanupWorker failed")
+            self.failed.emit(str(exc))
+
+
+class TagUpgradeWorker(QThread):
+    """Upgrades single-format (Picasa-only or WLPG-only) tagged photos to both formats."""
+
+    progress = pyqtSignal(int, int, str)
+    finished_result = pyqtSignal(object)  # UpgradeTagsResult
+    failed = pyqtSignal(str)
+
+    def __init__(
+        self,
+        db: FaceDatabase,
+        exiftool_path: Optional[str] = None,
+        chunk_size: int = 150,
+        write_mwg_regions: bool = True,
+        write_mp_regions: bool = True,
+        write_keywords: bool = False,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.db = db
+        self.exiftool_path = exiftool_path
+        self.chunk_size = chunk_size
+        self.write_mwg_regions = bool(write_mwg_regions)
+        self.write_mp_regions = bool(write_mp_regions)
+        self.write_keywords = bool(write_keywords)
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            photos = self.db.get_confirmed_photos_for_upgrade()
+            tasks: List[PhotoWriteTask] = []
+            for photo in photos:
+                confirmed = self.db.get_confirmed_faces_for_photo(photo.id)
+                if confirmed:
+                    tasks.append(PhotoWriteTask(photo=photo, confirmed_faces=confirmed))
+            result = upgrade_dual_face_tags_batch(
+                tasks,
+                exiftool_path=self.exiftool_path,
+                chunk_size=self.chunk_size,
+                progress_cb=lambda cur, tot, msg: self.progress.emit(cur, tot, msg),
+                cancel_check=self._cancel_event.is_set,
+                write_mwg_regions=self.write_mwg_regions,
+                write_mp_regions=self.write_mp_regions,
+                write_keywords=self.write_keywords,
+            )
+            if result.upgraded:
+                self.db.mark_photos_clean(result.upgraded)
+            self.finished_result.emit(result)
+        except Exception as exc:
+            logger.exception("TagUpgradeWorker failed")
             self.failed.emit(str(exc))
 
 
@@ -622,6 +730,58 @@ def _run_suggestions_sync(db: FaceDatabase, threshold: float) -> int:
     return len(suggestions)
 
 
+def _split_conflicting_suggested_clusters(
+    cluster_map: Dict[int, int],
+    suggested_map: Dict[int, int],
+) -> Dict[int, int]:
+    """
+    Prevent a single unnamed cluster from mixing faces that are confidently
+    suggested as different known people (e.g. Kara 66% inside a Lisa 94% cluster).
+
+    If a cluster contains faces with >=2 distinct above-threshold suggested people,
+    the dominant suggested person (plus any unmatched faces) keeps the original
+    cluster ID, and each other suggested person is split into their own cluster ID.
+    """
+    if not cluster_map or not suggested_map:
+        return cluster_map
+
+    by_cid: Dict[int, List[int]] = {}
+    max_cid = 0
+    for fid, cid in cluster_map.items():
+        if cid >= 0:
+            by_cid.setdefault(cid, []).append(fid)
+            if cid > max_cid:
+                max_cid = cid
+
+    next_cid = max_cid + 1
+    out = dict(cluster_map)
+    for cid, fids in by_cid.items():
+        if len(fids) < 2:
+            continue
+        pid_counts: Dict[int, int] = {}
+        for fid in fids:
+            pid = suggested_map.get(fid)
+            if pid is not None:
+                pid_counts[pid] = pid_counts.get(pid, 0) + 1
+        if len(pid_counts) <= 1:
+            continue
+
+        # Dominant person keeps the original cluster_id; each minority person gets a new cluster_id
+        dominant_pid = max(pid_counts.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+        split_cids: Dict[int, int] = {}
+        for pid in sorted(pid_counts.keys()):
+            if pid != dominant_pid:
+                split_cids[pid] = next_cid
+                next_cid += 1
+
+        for fid in fids:
+            pid = suggested_map.get(fid)
+            if pid is not None and pid in split_cids:
+                out[fid] = split_cids[pid]
+
+    return out
+
+
 def _run_clustering_sync(db: FaceDatabase, distance_threshold: float) -> int:
     cand_ids, cand_mat = db.get_candidate_unassigned_embeddings()
     engine = ClusteringEngine()
@@ -630,6 +790,8 @@ def _run_clustering_sync(db: FaceDatabase, distance_threshold: float) -> int:
         embeddings=cand_mat,
         distance_threshold=distance_threshold,
     )
+    suggested_map = db.get_suggested_person_map()
+    cluster_map = _split_conflicting_suggested_clusters(cluster_map, suggested_map)
     db.apply_clusters(cluster_map)
     return len(set(cluster_map.values())) if cluster_map else 0
 
@@ -657,6 +819,7 @@ class MainWindow(QMainWindow):
         self._active_worker: Optional[QThread] = None
         self._recalc_worker: Optional[RecalculateWorker] = None
         self._recalc_pending = False
+        self._recalc_pending_cluster = False
         self._current_view: str = "clusters"  # "clusters", "person", "unassigned", "ignored"
         self._selected_person_id: Optional[int] = None
 
@@ -673,6 +836,7 @@ class MainWindow(QMainWindow):
         self.write_keywords = self.db.get_setting("write_keywords", "1") == "1"
         self.write_mwg_regions = self.db.get_setting("write_mwg_regions", "1") == "1"
         self.write_mp_regions = self.db.get_setting("write_mp_regions", "1") == "1"
+        self.write_ignored_metadata = self.db.get_setting("write_ignored_metadata", "1") == "1"
         self.exiftool_batch_size = int(self.db.get_setting("exiftool_batch_size", "150"))
         self.custom_exiftool_path = self.db.get_setting("exiftool_path", "")
         self.auto_advance_face = self.db.get_setting("auto_advance_face", "1") == "1"
@@ -687,6 +851,13 @@ class MainWindow(QMainWindow):
         self._threshold_debounce.setSingleShot(True)
         self._threshold_debounce.setInterval(250)
         self._threshold_debounce.timeout.connect(self._trigger_recalculate)
+
+        self._thumb_debounce = QTimer(self)
+        self._thumb_debounce.setSingleShot(True)
+        self._thumb_debounce.setInterval(90)
+        self._thumb_debounce.timeout.connect(
+            lambda: self._apply_global_thumb_size(self.unnamed_thumb_size, rebuild_clusters=False)
+        )
 
         self._build_ui()
         self._refresh_all_views()
@@ -756,6 +927,14 @@ class MainWindow(QMainWindow):
         self.btn_settings.clicked.connect(self._open_settings_dialog)
         toolbar.addWidget(self.btn_settings)
 
+        self.btn_view_pending = QPushButton("View Pending...")
+        self.btn_view_pending.setToolTip(
+            "Inspect all photos queued for metadata write and clear individual or all pending tasks"
+        )
+        self.btn_view_pending.setEnabled(False)
+        self.btn_view_pending.clicked.connect(self._open_pending_tasks_dialog)
+        toolbar.addWidget(self.btn_view_pending)
+
         self.btn_save_tags = QPushButton("Save Pending Tags to Photos (0)")
         self.btn_save_tags.setProperty("accent", "warning")
         self.btn_save_tags.setEnabled(False)
@@ -769,6 +948,7 @@ class MainWindow(QMainWindow):
         self.sidebar.set_active_nav("clusters")
         self.sidebar.set_sort_mode(self.people_sort_mode)
         self.sidebar.view_all_photos.connect(self._show_all_photos)
+        self.sidebar.view_all_people.connect(self._show_all_people)
         self.sidebar.view_unnamed_clusters.connect(self._show_unnamed_clusters)
         self.sidebar.view_all_unassigned.connect(self._show_all_unassigned)
         self.sidebar.view_ignored_faces.connect(self._show_ignored_faces)
@@ -784,6 +964,7 @@ class MainWindow(QMainWindow):
 
         # Page 0: Unnamed Clusters
         self.clusters_view = UnnamedClustersWidget(self.thumb_cache)
+        self.clusters_view.set_attach_guesses_cb(self._attach_best_guesses)
         self.clusters_view.dist_slider.setValue(int(round(self.cluster_distance * 100)))
         self.clusters_view.set_thumb_size(self.unnamed_thumb_size, rebuild=False)
         self.clusters_view.set_sort_mode(self.cluster_sort_mode)
@@ -793,6 +974,13 @@ class MainWindow(QMainWindow):
         self.clusters_view.preview_face_requested.connect(self._open_photo_preview)
         self.clusters_view.preview_cluster_face_requested.connect(self._open_cluster_photo_preview)
         self.clusters_view.assign_single_requested.connect(self._prompt_assign_faces)
+        self.clusters_view.confirm_inspected_faces_requested.connect(
+            self._on_confirm_inspected_cluster_faces
+        )
+        self.clusters_view.remove_from_cluster_requested.connect(
+            self._on_remove_faces_from_cluster
+        )
+        self.clusters_view.inspect_back_requested.connect(self._on_inspect_back)
         self.clusters_view.sort_mode_changed.connect(self._on_cluster_sort_changed)
         self.clusters_view.inspect_grid.face_assign_requested.connect(self._prompt_assign_faces)
         self.clusters_view.inspect_grid.face_ignore_requested.connect(self._on_ignore_faces)
@@ -800,6 +988,8 @@ class MainWindow(QMainWindow):
 
         # Page 1: Person Detail View
         self.person_view = PersonDetailWidget(self.thumb_cache)
+        self.person_view.set_confirmed_sort_cb(self._sort_confirmed_faces)
+        self.person_view.set_suggested_sort_cb(self._sort_suggested_faces)
         self.person_view.set_thumb_size(self.unnamed_thumb_size)
         self.person_view.rename_clicked.connect(self._rename_person)
         self.person_view.merge_clicked.connect(self._merge_person)
@@ -842,6 +1032,18 @@ class MainWindow(QMainWindow):
         btn_u_folders.setChecked(True)
         btn_u_folders.setToolTip("Show or hide the folder filter sidebar")
         u_bar.addWidget(btn_u_folders)
+
+        self.unassigned_sort_combo = QComboBox()
+        self.unassigned_sort_combo.addItem("Sort: Highest Similarity %", "sim_desc")
+        self.unassigned_sort_combo.addItem("Sort: Lowest Similarity %", "sim_asc")
+        self.unassigned_sort_combo.addItem("Sort: Date (Newest First)", "date_desc")
+        self.unassigned_sort_combo.addItem("Sort: Date (Oldest First)", "date_asc")
+        self.unassigned_sort_combo.addItem("Sort: Path (A–Z)", "path_az")
+        self.unassigned_sort_combo.addItem("Sort: Filename (A–Z)", "filename_az")
+        self.unassigned_sort_combo.setToolTip("Choose how unassigned faces are ordered")
+        self.unassigned_sort_combo.currentIndexChanged.connect(self._apply_unassigned_folder_filter)
+        u_bar.addWidget(self.unassigned_sort_combo)
+
         btn_u_assign = QPushButton("Assign Selected to Person...")
         btn_u_assign.setProperty("accent", "primary")
         btn_u_assign.clicked.connect(
@@ -946,6 +1148,12 @@ class MainWindow(QMainWindow):
         self.photo_tagger.assign_face_requested.connect(
             lambda fid, pname: self._on_tag_faces_by_name([fid], pname)
         )
+        self.photo_tagger.confirm_all_suggested_requested.connect(
+            self._on_confirm_photo_suggestions
+        )
+        self.photo_tagger.ignore_all_remaining_requested.connect(
+            self._on_ignore_faces
+        )
         self.photo_tagger.unassign_face_requested.connect(
             lambda fid: self._on_unassign_faces([fid])
         )
@@ -965,6 +1173,15 @@ class MainWindow(QMainWindow):
         self.photo_tagger.set_docked_mode(True)
         self._tagger_dock_layout.addWidget(self.photo_tagger)
         self.stack.addWidget(self._tagger_dock_page)
+
+        # Page 6: All People Grid View (with Sorting & Search)
+        self.people_grid_view = PeopleGridWidget(self.thumb_cache)
+        self.people_grid_view.set_thumb_size(self.unnamed_thumb_size)
+        self.people_grid_view.person_selected.connect(self._show_person)
+        self.people_grid_view.person_rename_requested.connect(self._rename_person)
+        self.people_grid_view.person_merge_requested.connect(self._merge_person)
+        self.people_grid_view.person_delete_requested.connect(self._delete_person)
+        self.stack.addWidget(self.people_grid_view)
 
         splitter.addWidget(self.stack)
         splitter.setStretchFactor(0, 0)
@@ -988,7 +1205,11 @@ class MainWindow(QMainWindow):
         self.btn_cancel.clicked.connect(self._cancel_active_worker)
         sb.addPermanentWidget(self.btn_cancel)
 
-        exif_ok = "ExifTool: Ready" if find_exiftool() else "ExifTool: Missing"
+        exif_ok = (
+            "ExifTool: Ready"
+            if find_exiftool(self.custom_exiftool_path or None)
+            else "ExifTool: Missing"
+        )
         self.provider_label = QLabel(f"  {exif_ok}  ")
         self.provider_label.setStyleSheet("color: #9CA6BC;")
         sb.addPermanentWidget(self.provider_label)
@@ -1002,8 +1223,9 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _refresh_all_views(self) -> None:
-        self._refresh_sidebar()
-        self._refresh_status_stats()
+        stats = self.db.get_library_stats()
+        self._refresh_sidebar(stats=stats)
+        self._refresh_status_stats(stats=stats)
 
         # Keep docked Photo Tagger open while tagging faces inside it
         if self._tagger_docked_open and not self._tagger_popped_out:
@@ -1028,6 +1250,10 @@ class MainWindow(QMainWindow):
         if self._current_view == "photos":
             self._refresh_photos_view()
             self.stack.setCurrentIndex(4)
+        elif self._current_view == "people_grid":
+            all_people = self.db.get_people_summary("", sort_by="confirmed_desc")
+            self.people_grid_view.set_people(all_people)
+            self.stack.setCurrentIndex(6)
         elif self._current_view == "clusters":
             self.clusters_view.set_folder_tree(
                 self.db.get_folders(),
@@ -1044,7 +1270,7 @@ class MainWindow(QMainWindow):
                     break
             self._attach_best_guesses(rep_faces)
             names = [p.name for p in self.db.get_people_summary()]
-            self.clusters_view.set_clusters(clusters, names)
+            self.clusters_view.set_clusters(clusters, names, preserve_state=True)
             self.stack.setCurrentIndex(0)
         elif self._current_view == "unassigned":
             self.unassigned_folder_filter.set_folder_tree(
@@ -1075,8 +1301,37 @@ class MainWindow(QMainWindow):
                 f"{len(filtered):,} face(s) in {os.path.basename(sel) or sel}"
             )
         else:
-            filtered = self._all_unassigned_faces
+            filtered = list(self._all_unassigned_faces)
             self.unassigned_count_lbl.setText(f"{len(filtered):,} face(s)")
+
+        mode = str(self.unassigned_sort_combo.currentData() or "sim_desc")
+        if mode == "sim_desc":
+            filtered.sort(
+                key=lambda f: (
+                    0 if f.suggested_person_name else 1,
+                    -float(f.suggestion_score or 0.0),
+                    f.id,
+                )
+            )
+        elif mode == "sim_asc":
+            filtered.sort(
+                key=lambda f: (
+                    0 if f.suggested_person_name else 1,
+                    float(f.suggestion_score or 0.0),
+                    f.id,
+                )
+            )
+        elif mode == "date_desc":
+            filtered.sort(key=lambda f: (-self._photo_sort_timestamp(f), -f.id))
+        elif mode == "date_asc":
+            filtered.sort(key=lambda f: (self._photo_sort_timestamp(f), f.id))
+        elif mode == "path_az":
+            filtered.sort(key=lambda f: (f.photo_path.lower(), f.id))
+        elif mode == "filename_az":
+            filtered.sort(
+                key=lambda f: (os.path.basename(f.photo_path).lower(), f.photo_path.lower(), f.id)
+            )
+
         self.unassigned_grid.set_faces(filtered)
 
     def _apply_ignored_folder_filter(self) -> None:
@@ -1111,10 +1366,13 @@ class MainWindow(QMainWindow):
         )
         self.photos_view.set_photos(photos)
 
-    def _refresh_sidebar(self, search_text: Optional[str] = None) -> None:
+    def _refresh_sidebar(
+        self, search_text: Optional[str] = None, stats: Optional[dict] = None
+    ) -> None:
         query = self.sidebar.search_input.text() if search_text is None else search_text
         people = self.db.get_people_summary(query, sort_by=self.people_sort_mode)
-        stats = self.db.get_library_stats()
+        if stats is None:
+            stats = self.db.get_library_stats()
         self.sidebar.update_counts(
             stats["clusters"],
             stats["unassigned"],
@@ -1134,26 +1392,33 @@ class MainWindow(QMainWindow):
         self.cluster_sort_mode = sort_mode
         self.db.set_setting("cluster_sort_mode", sort_mode)
 
-    def _on_global_thumb_slider_moved(self, size_px: int) -> None:
-        self.unnamed_thumb_size = size_px
-        self.global_thumb_label.setText(f" {size_px}px ")
-        # Update all virtualized QListView grids immediately while dragging
+    def _apply_global_thumb_size(self, size_px: int, rebuild_clusters: bool = True) -> None:
         self.photos_view.set_thumb_size(size_px)
+        self.people_grid_view.set_thumb_size(size_px)
         self.person_view.set_thumb_size(size_px)
         self.unassigned_grid.set_thumb_size(size_px)
         self.ignored_grid.set_thumb_size(size_px)
-        if not self.global_thumb_slider.isSliderDown():
-            self.db.set_setting("unnamed_thumb_size", str(size_px))
+        if rebuild_clusters:
             self.clusters_view.set_thumb_size(size_px, rebuild=True)
 
+    def _on_global_thumb_slider_moved(self, size_px: int) -> None:
+        self.unnamed_thumb_size = size_px
+        self.global_thumb_label.setText(f" {size_px}px ")
+        self._thumb_debounce.start()
+        if not self.global_thumb_slider.isSliderDown():
+            self.db.set_setting("unnamed_thumb_size", str(size_px))
+            self._apply_global_thumb_size(size_px, rebuild_clusters=True)
+
     def _on_global_thumb_slider_released(self) -> None:
+        self._thumb_debounce.stop()
         size_px = self.global_thumb_slider.value()
         self.unnamed_thumb_size = size_px
         self.db.set_setting("unnamed_thumb_size", str(size_px))
-        self.clusters_view.set_thumb_size(size_px, rebuild=True)
+        self._apply_global_thumb_size(size_px, rebuild_clusters=True)
 
-    def _refresh_status_stats(self) -> None:
-        stats = self.db.get_library_stats()
+    def _refresh_status_stats(self, stats: Optional[dict] = None) -> None:
+        if stats is None:
+            stats = self.db.get_library_stats()
         self.stats_label.setText(
             f"Photos: {stats['photos']:,}  |  People: {stats['people']:,}  |  "
             f"Tagged Faces: {stats['confirmed']:,}  |  Suggestions: {stats['suggested']:,}"
@@ -1161,6 +1426,7 @@ class MainWindow(QMainWindow):
         dirty = stats["dirty"]
         self.btn_save_tags.setText(f"Save Pending Tags to Photos ({dirty:,})")
         self.btn_save_tags.setEnabled(dirty > 0 and self._active_worker is None)
+        self.btn_view_pending.setEnabled(dirty > 0 and self._active_worker is None)
 
     def _exit_docked_tagger_if_open(self) -> None:
         if self._tagger_docked_open:
@@ -1170,6 +1436,12 @@ class MainWindow(QMainWindow):
     def _show_all_photos(self) -> None:
         self._exit_docked_tagger_if_open()
         self._current_view = "photos"
+        self._selected_person_id = None
+        self._refresh_all_views()
+
+    def _show_all_people(self) -> None:
+        self._exit_docked_tagger_if_open()
+        self._current_view = "people_grid"
         self._selected_person_id = None
         self._refresh_all_views()
 
@@ -1337,9 +1609,9 @@ class MainWindow(QMainWindow):
         folders = self.db.get_folders()
         if not folders:
             self._open_folders_dialog()
-            folders = self.db.get_folders()
-            if not folders:
-                return
+            # _open_folders_dialog already prompts to scan newly added folders
+            # (or launches a force rescan); never double-launch ScanWorker.
+            return
 
         self._launch_scan_worker(folders=folders, file_paths=())
 
@@ -1436,7 +1708,11 @@ class MainWindow(QMainWindow):
             event.ignore()
 
     def _on_provider_ready(self, provider: str) -> None:
-        exif_ok = "ExifTool: Ready" if find_exiftool() else "ExifTool: Missing"
+        exif_ok = (
+            "ExifTool: Ready"
+            if find_exiftool(self.custom_exiftool_path or None)
+            else "ExifTool: Missing"
+        )
         self.provider_label.setText(f"  Engine: {provider}  |  {exif_ok}  ")
 
     def _on_scan_finished(self, summary: dict) -> None:
@@ -1465,10 +1741,16 @@ class MainWindow(QMainWindow):
         self._trigger_recalculate(also_cluster=True)
 
     def _trigger_recalculate(self, also_cluster: bool = False) -> None:
+        if self._active_worker is not None:
+            self._recalc_pending = True
+            self._recalc_pending_cluster = self._recalc_pending_cluster or also_cluster
+            return
         if self._recalc_worker is not None and self._recalc_worker.isRunning():
             self._recalc_pending = True
+            self._recalc_pending_cluster = self._recalc_pending_cluster or also_cluster
             return
         self._recalc_pending = False
+        self._recalc_pending_cluster = False
         self.status_msg.setText("Recalculating suggestions...")
         worker = RecalculateWorker(
             db=self.db,
@@ -1479,16 +1761,37 @@ class MainWindow(QMainWindow):
         )
         worker.finished_ok.connect(self._on_recalc_finished)
         worker.failed.connect(lambda err: self.status_msg.setText(f"Recalculation error: {err}"))
+        worker.finished.connect(self._on_recalc_thread_finished)
+        worker.finished.connect(worker.deleteLater)
         self._recalc_worker = worker
         worker.start()
 
     def _on_recalc_finished(self, suggestion_count: int) -> None:
-        self._refresh_all_views()
+        was_recluster = bool(self._recalc_worker is not None and self._recalc_worker.also_cluster)
+        # When browsing Unnamed Clusters (or inspecting a cluster) and only background
+        # suggestions were recalculated (not a full Re-cluster), update sidebar/status
+        # counts without tearing down and rebuilding all cluster cards under the user.
+        if (
+            not was_recluster
+            and self._current_view == "clusters"
+            and not (self._tagger_docked_open and not self._tagger_popped_out)
+        ):
+            stats = self.db.get_library_stats()
+            self._refresh_sidebar(stats=stats)
+            self._refresh_status_stats(stats=stats)
+        else:
+            self._refresh_all_views()
         self.status_msg.setText(
             f"Suggestions updated ({suggestion_count} pending above {int(round(self.confidence_threshold * 100))}%)."
         )
-        if self._recalc_pending:
-            self._trigger_recalculate(also_cluster=False)
+
+    def _on_recalc_thread_finished(self) -> None:
+        self._recalc_worker = None
+        if self._recalc_pending and self._active_worker is None:
+            want_cluster = self._recalc_pending_cluster
+            self._recalc_pending = False
+            self._recalc_pending_cluster = False
+            self._trigger_recalculate(also_cluster=want_cluster)
 
     # ------------------------------------------------------------------
     # Face Tagging, Confirmation, Rejection, Merge & Rename Actions
@@ -1528,13 +1831,83 @@ class MainWindow(QMainWindow):
         self._refresh_all_views()
         self._trigger_recalculate(also_cluster=False)
 
+    def _refresh_after_faces_removed_from_pool(
+        self,
+        face_ids: Sequence[int],
+        new_person_name: Optional[str] = None,
+    ) -> None:
+        """
+        Fast UI refresh when faces are tagged or ignored: if currently viewing
+        Unnamed Clusters, remove only the affected card(s)/face(s) in-place
+        instead of re-querying, re-scoring 4,000 faces, and rebuilding 60 cards.
+        """
+        if (
+            self._current_view == "clusters"
+            and not (self._tagger_docked_open and not self._tagger_popped_out)
+        ):
+            self.clusters_view.remove_faces_in_place(
+                face_ids, new_person_name=new_person_name
+            )
+            stats = self.db.get_library_stats()
+            self._refresh_sidebar(stats=stats)
+            self._refresh_status_stats(stats=stats)
+            return
+        self._refresh_all_views()
+
     def _on_tag_faces_by_name(self, face_ids: List[int], person_name: str) -> None:
         clean = person_name.strip()
         if not face_ids or not clean:
             return
         person_id = self.db.get_or_create_person(clean)
         self.db.confirm_faces(face_ids, person_id)
-        self._refresh_all_views()
+        self._refresh_after_faces_removed_from_pool(face_ids, new_person_name=clean)
+        self._trigger_recalculate(also_cluster=False)
+
+    def _on_confirm_inspected_cluster_faces(self, face_ids: List[int], person_name: str) -> None:
+        clean = person_name.strip()
+        if not face_ids or not clean:
+            return
+        person_id = self.db.get_or_create_person(clean)
+        self.db.confirm_faces(face_ids, person_id)
+        stats = self.db.get_library_stats()
+        self._refresh_sidebar(stats=stats)
+        self._refresh_status_stats(stats=stats)
+
+    def _on_remove_faces_from_cluster(
+        self, face_ids: List[int], rejected_person_name: str
+    ) -> None:
+        if not face_ids:
+            return
+        self.db.detach_faces_from_cluster(
+            face_ids, rejected_person_name=rejected_person_name or None
+        )
+        stats = self.db.get_library_stats()
+        self._refresh_sidebar(stats=stats)
+        self._refresh_status_stats(stats=stats)
+
+    def _on_inspect_back(self, dirty: bool) -> None:
+        if dirty:
+            self._refresh_all_views()
+            self._trigger_recalculate(also_cluster=False)
+
+    def _on_confirm_photo_suggestions(self, pairs: List[tuple[int, str]]) -> None:
+        if not pairs:
+            return
+        by_name: dict[str, List[int]] = {}
+        for fid, pname in pairs:
+            clean = pname.strip()
+            if clean:
+                by_name.setdefault(clean, []).append(int(fid))
+        if not by_name:
+            return
+        all_fids: List[int] = []
+        last_name: Optional[str] = None
+        for pname, fids in by_name.items():
+            pid = self.db.get_or_create_person(pname)
+            self.db.confirm_faces(fids, pid)
+            all_fids.extend(fids)
+            last_name = pname
+        self._refresh_after_faces_removed_from_pool(all_fids, new_person_name=last_name)
         self._trigger_recalculate(also_cluster=False)
 
     def _prompt_assign_faces(self, face_ids: List[int]) -> None:
@@ -1557,14 +1930,18 @@ class MainWindow(QMainWindow):
     def _on_ignore_faces(self, face_ids: List[int]) -> None:
         if not face_ids:
             return
-        self.db.ignore_faces(face_ids)
-        self._refresh_all_views()
+        self.db.ignore_faces(
+            face_ids, mark_dirty_for_ignores=self.write_ignored_metadata
+        )
+        self._refresh_after_faces_removed_from_pool(face_ids)
         self._trigger_recalculate(also_cluster=False)
 
     def _on_restore_ignored(self, face_ids: List[int]) -> None:
         if not face_ids:
             return
-        self.db.restore_ignored_faces(face_ids)
+        self.db.restore_ignored_faces(
+            face_ids, mark_dirty_for_ignores=self.write_ignored_metadata
+        )
         self._refresh_all_views()
         self._trigger_recalculate(also_cluster=True)
 
@@ -1572,6 +1949,171 @@ class MainWindow(QMainWindow):
         if self._selected_person_id is not None:
             self.db.set_person_cover(self._selected_person_id, face_id)
             self._refresh_all_views()
+
+    _FILENAME_DATE_RE = re.compile(
+        r"(?<!\d)(19\d{2}|20\d{2})[-_.]?(0[1-9]|1[0-2])[-_.]?(0[1-9]|[12]\d|3[01])(?!\d)"
+    )
+
+    @classmethod
+    def _photo_sort_timestamp(cls, face: FaceRecord) -> float:
+        """
+        Best-effort photo date timestamp: parses YYYY-MM-DD / YYYYMMDD from the
+        filename when present (helpful for copied/scanned photos), otherwise falls
+        back to the preserved file modification time (photo_mtime).
+        """
+        fname = os.path.basename(face.photo_path)
+        m = cls._FILENAME_DATE_RE.search(fname)
+        if m is not None:
+            try:
+                y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                return datetime(y, mo, d).timestamp()
+            except ValueError:
+                pass
+        return float(face.photo_mtime or 0.0)
+
+    def _sort_confirmed_faces(
+        self, person_id: int, faces: List[FaceRecord], mode: str
+    ) -> List[FaceRecord]:
+        return self._sort_person_faces(person_id, faces, mode, use_suggested=False)
+
+    def _sort_suggested_faces(
+        self, person_id: int, faces: List[FaceRecord], mode: str
+    ) -> List[FaceRecord]:
+        if len(faces) <= 1 or mode == "score_desc":
+            return faces
+        return self._sort_person_faces(person_id, faces, mode, use_suggested=True)
+
+    def _sort_person_faces(
+        self, person_id: int, faces: List[FaceRecord], mode: str, use_suggested: bool = False
+    ) -> List[FaceRecord]:
+        if len(faces) <= 1 or mode in ("added_desc", "score_desc"):
+            return faces
+
+        if mode == "date_desc":
+            return sorted(
+                faces,
+                key=lambda f: (-self._photo_sort_timestamp(f), -f.id),
+            )
+
+        if mode == "date_asc":
+            return sorted(
+                faces,
+                key=lambda f: (self._photo_sort_timestamp(f), f.id),
+            )
+
+        if mode == "folder_az":
+            return sorted(
+                faces,
+                key=lambda f: (
+                    os.path.dirname(f.photo_path).lower(),
+                    os.path.basename(f.photo_path).lower(),
+                    f.id,
+                ),
+            )
+
+        if mode == "outliers_first":
+            if use_suggested:
+                # For Suggestions, lowest match score against the person is the clearest outlier signal
+                return sorted(
+                    faces,
+                    key=lambda f: (float(f.suggestion_score or 0.0), f.id),
+                )
+            fids, mat = self.db.get_confirmed_embeddings_for_person(person_id)
+            if len(fids) <= 1:
+                return faces
+            norms = np.linalg.norm(mat, axis=1, keepdims=True)
+            norms = np.where(norms > 1e-12, norms, 1.0)
+            E = (mat / norms).astype(np.float32, copy=False)
+            n = len(fids)
+            k = min(5, n - 1)
+            scores: Dict[int, float] = {}
+            chunk = 1000
+            for start in range(0, n, chunk):
+                end = min(n, start + chunk)
+                sims = E[start:end] @ E.T  # (batch, n)
+                # Exclude self-similarity on the diagonal
+                row_idx = np.arange(end - start)
+                sims[row_idx, start + row_idx] = -2.0
+                if k == n - 1:
+                    top_k = np.sort(sims, axis=1)[:, -k:]
+                else:
+                    top_k = np.partition(sims, n - k, axis=1)[:, -k:]
+                means = top_k.mean(axis=1)
+                for offset, val in enumerate(means):
+                    scores[fids[start + offset]] = float(val)
+            # Lowest top-5 similarity first (outliers at top); manual boxes at end
+            return sorted(
+                faces,
+                key=lambda f: (scores.get(f.id, 2.0), f.id),
+            )
+
+        if mode == "visual_groups":
+            fids, mat = (
+                self.db.get_suggested_embeddings_for_person(person_id)
+                if use_suggested
+                else self.db.get_confirmed_embeddings_for_person(person_id)
+            )
+            if len(fids) <= 1:
+                return faces
+            norms = np.linalg.norm(mat, axis=1, keepdims=True)
+            norms = np.where(norms > 1e-12, norms, 1.0)
+            E = (mat / norms).astype(np.float32, copy=False)
+            engine = ClusteringEngine()
+            cluster_map = engine.cluster_faces(
+                face_ids=fids, embeddings=E, distance_threshold=0.38
+            )
+            by_cid: Dict[int, List[int]] = {}
+            idx_by_fid = {fid: i for i, fid in enumerate(fids)}
+            for fid, cid in cluster_map.items():
+                by_cid.setdefault(cid, []).append(fid)
+
+            face_by_id = {f.id: f for f in faces}
+            # Order multi-face visual eras chronologically (oldest median date -> newest),
+            # placing singleton outliers together at the end.
+            group_order: List[tuple] = []
+            for cid, group_fids in by_cid.items():
+                is_singleton = 1 if len(group_fids) == 1 else 0
+                ts_vals = sorted(
+                    self._photo_sort_timestamp(face_by_id[fid])
+                    for fid in group_fids
+                    if fid in face_by_id
+                )
+                med_ts = ts_vals[len(ts_vals) // 2] if ts_vals else 0.0
+                group_order.append((is_singleton, med_ts, -len(group_fids), cid, group_fids))
+            group_order.sort()
+
+            ordered: List[FaceRecord] = []
+            seen: set[int] = set()
+            for _, _, _, _, group_fids in group_order:
+                # Within each visual era, sort by similarity to the era centroid
+                if len(group_fids) > 1:
+                    idxs = [idx_by_fid[fid] for fid in group_fids]
+                    sub = E[idxs]
+                    centroid = sub.mean(axis=0)
+                    cn = float(np.linalg.norm(centroid))
+                    if cn > 1e-12:
+                        centroid /= cn
+                    csims = sub @ centroid
+                    ranked = sorted(
+                        zip(group_fids, csims.tolist()),
+                        key=lambda kv: -kv[1],
+                    )
+                    for fid, _ in ranked:
+                        if fid in face_by_id:
+                            ordered.append(face_by_id[fid])
+                            seen.add(fid)
+                else:
+                    fid = group_fids[0]
+                    if fid in face_by_id:
+                        ordered.append(face_by_id[fid])
+                        seen.add(fid)
+            # Append any manual boxes (no AI embedding) at the end
+            for f in faces:
+                if f.id not in seen:
+                    ordered.append(f)
+            return ordered
+
+        return faces
 
     def _rename_person(self, person_id: int) -> None:
         person = self.db.get_person_by_id(person_id)
@@ -1860,6 +2402,46 @@ class MainWindow(QMainWindow):
     # Safe Metadata Export via ExifTool
     # ------------------------------------------------------------------
 
+    def _open_pending_tasks_dialog(self) -> None:
+        if self._active_worker is not None:
+            QMessageBox.information(self, "Busy", "Another background task is currently running.")
+            return
+        items = self.db.get_dirty_photos_summary()
+        dlg = PendingTasksDialog(items, parent=self)
+
+        def _refresh_counts() -> None:
+            stats = self.db.get_library_stats()
+            self._refresh_sidebar(stats=stats)
+            self._refresh_status_stats(stats=stats)
+            if self._current_view == "person" and self._selected_person_id is not None:
+                p_dirty = self.db.get_dirty_count_for_person(self._selected_person_id)
+                self.person_view.btn_save_person.setText(f"Save Pending ({p_dirty})")
+                self.person_view.btn_save_person.setEnabled(p_dirty > 0)
+
+        def _clear_selected(photo_ids: List[int]) -> None:
+            cleared = self.db.clear_dirty_photos(photo_ids)
+            _refresh_counts()
+            self.status_msg.setText(f"Cleared {cleared:,} photo(s) from the pending save queue.")
+
+        def _clear_all() -> None:
+            cleared = self.db.clear_dirty_photos(None)
+            _refresh_counts()
+            self.status_msg.setText(f"Cleared all {cleared:,} pending save task(s).")
+
+        def _open_photo(photo_id: int, photo_path: str) -> None:
+            dlg.accept()
+            self._open_photo_browser_dialog(
+                photo_list=[(photo_id, photo_path)],
+                start_index=0,
+                active_face_id=None,
+            )
+
+        dlg.clear_selected_requested.connect(_clear_selected)
+        dlg.clear_all_requested.connect(_clear_all)
+        dlg.open_photo_requested.connect(_open_photo)
+        dlg.save_all_requested.connect(self._start_metadata_write)
+        dlg.exec()
+
     def _start_metadata_write(self) -> None:
         photos = self.db.get_dirty_photos()
         self._run_scoped_metadata_write(photos, scope_desc="all pending photos")
@@ -1901,6 +2483,7 @@ class MainWindow(QMainWindow):
             "write_keywords": self.write_keywords,
             "write_mwg_regions": self.write_mwg_regions,
             "write_mp_regions": self.write_mp_regions,
+            "write_ignored_metadata": self.write_ignored_metadata,
             "exiftool_batch_size": self.exiftool_batch_size,
             "exiftool_path": self.custom_exiftool_path,
             "confidence_threshold": self.confidence_threshold,
@@ -1922,6 +2505,7 @@ class MainWindow(QMainWindow):
         self.write_keywords = bool(vals["write_keywords"])
         self.write_mwg_regions = bool(vals["write_mwg_regions"])
         self.write_mp_regions = bool(vals["write_mp_regions"])
+        self.write_ignored_metadata = bool(vals["write_ignored_metadata"])
         self.exiftool_batch_size = int(vals["exiftool_batch_size"])
         self.custom_exiftool_path = str(vals["exiftool_path"])
         self.confidence_threshold = float(vals["confidence_threshold"])
@@ -1935,6 +2519,9 @@ class MainWindow(QMainWindow):
         self.db.set_setting("write_keywords", "1" if self.write_keywords else "0")
         self.db.set_setting("write_mwg_regions", "1" if self.write_mwg_regions else "0")
         self.db.set_setting("write_mp_regions", "1" if self.write_mp_regions else "0")
+        self.db.set_setting(
+            "write_ignored_metadata", "1" if self.write_ignored_metadata else "0"
+        )
         self.db.set_setting("exiftool_batch_size", str(self.exiftool_batch_size))
         self.db.set_setting("exiftool_path", self.custom_exiftool_path)
         self.db.set_setting("confidence_threshold", f"{self.confidence_threshold:.4f}")
@@ -1978,6 +2565,74 @@ class MainWindow(QMainWindow):
 
         if dlg.cleanup_keywords_requested:
             self._start_keyword_cleanup()
+        elif dlg.upgrade_tags_requested:
+            self._start_tag_upgrade()
+        elif dlg.write_existing_ignored_requested:
+            self._start_write_existing_ignored()
+
+    def _start_write_existing_ignored(self) -> None:
+        if self._active_worker is not None:
+            QMessageBox.information(self, "Busy", "Another background task is currently running.")
+            return
+
+        exe = find_exiftool(self.custom_exiftool_path or None)
+        if not exe:
+            QMessageBox.warning(
+                self,
+                "ExifTool Not Found",
+                "ExifTool is required to write ignored-face metadata into photo files.",
+            )
+            return
+
+        photos, total_with_ignored = self.db.get_photos_needing_ignore_write()
+        if not photos:
+            if total_with_ignored == 0:
+                QMessageBox.information(
+                    self,
+                    "No Ignored Faces Found",
+                    "There are currently no photos with ignored faces in your library.",
+                )
+            else:
+                QMessageBox.information(
+                    self,
+                    "Already Up To Date",
+                    f"All {total_with_ignored:,} photo(s) with ignored faces already carry "
+                    "up-to-date ignore markers. Nothing to write.",
+                )
+            return
+
+        already = max(0, total_with_ignored - len(photos))
+        ans = QMessageBox.question(
+            self,
+            "Write Existing Ignored Faces to Metadata",
+            f"Write private ignored-face markers (XMP-aifacetagger) to {len(photos):,} photo(s)?\n\n"
+            f"• {total_with_ignored:,} photo(s) have ignored faces; "
+            f"{already:,} already have up-to-date markers and are skipped.\n"
+            f"• Completely invisible in Windows Photos, Lightroom, DigiKam, and Immich.\n"
+            f"• Preserves all existing confirmed face tags, keywords, and original file timestamps.\n"
+            f"• If cancelled partway through, remaining photos stay queued in Save Pending.",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        self.db.mark_photos_dirty([ph.id for ph in photos])
+        self._refresh_all_views()
+
+        worker = MetadataWriteWorker(
+            db=self.db,
+            exiftool_path=exe,
+            chunk_size=self.exiftool_batch_size,
+            photos_to_write=photos,
+            write_mwg_regions=self.write_mwg_regions,
+            write_mp_regions=self.write_mp_regions,
+            write_keywords=self.write_keywords,
+            write_ignored_metadata=True,
+            parent=self,
+        )
+        worker.progress.connect(self._on_worker_progress)
+        worker.finished_result.connect(self._on_metadata_write_finished)
+        worker.failed.connect(self._on_worker_failed)
+        self._begin_busy_worker(worker, f"Writing ignored-face metadata to {len(photos):,} photo(s)...")
 
     def _start_keyword_cleanup(self) -> None:
         if self._active_worker is not None:
@@ -2058,6 +2713,92 @@ class MainWindow(QMainWindow):
                 "All face regions, non-person keywords, and original timestamps were preserved.",
             )
 
+    def _start_tag_upgrade(self) -> None:
+        if self._active_worker is not None:
+            QMessageBox.information(self, "Busy", "Another background task is currently running.")
+            return
+
+        exe = find_exiftool(self.custom_exiftool_path or None)
+        if not exe:
+            if sys.platform == "win32" and shutil.which("winget"):
+                ans_inst = QMessageBox.question(
+                    self,
+                    "ExifTool Not Found",
+                    "ExifTool is required to upgrade photo face tags.\n\n"
+                    "Would you like to install ExifTool automatically via winget now?",
+                )
+                if ans_inst == QMessageBox.StandardButton.Yes:
+                    self._start_exiftool_install()
+                return
+            QMessageBox.critical(
+                self,
+                "ExifTool Not Found",
+                "ExifTool is required to upgrade photo face tags.\n\n"
+                "Please install ExifTool and add it to your PATH (or set its path in Settings).",
+            )
+            return
+
+        photos = self.db.get_confirmed_photos_for_upgrade()
+        if not photos:
+            QMessageBox.information(
+                self, "No Tagged Photos", "There are no confirmed tagged photos in the library to upgrade."
+            )
+            return
+
+        kw_note = (
+            "• Person names will also be synced to keyword tags (per your Settings)."
+            if self.write_keywords
+            else "• Existing photo keywords will be left untouched (per your Settings)."
+        )
+        ans = QMessageBox.question(
+            self,
+            "Upgrade / Sync Face Tags to Both Formats",
+            f"Inspect {len(photos):,} tagged photo(s) and upgrade any that are missing "
+            "Picasa/MWG or Windows People (WLPG) face regions?\n\n"
+            "• Photos that already have both formats on disk will be skipped untouched.\n"
+            f"{kw_note}\n"
+            "• Original file modification timestamps will be strictly preserved.",
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+
+        worker = TagUpgradeWorker(
+            self.db,
+            exiftool_path=exe,
+            chunk_size=self.exiftool_batch_size,
+            write_mwg_regions=self.write_mwg_regions,
+            write_mp_regions=self.write_mp_regions,
+            write_keywords=self.write_keywords,
+            parent=self,
+        )
+        worker.progress.connect(self._on_worker_progress)
+        worker.finished_result.connect(self._on_tag_upgrade_finished)
+        worker.failed.connect(self._on_worker_failed)
+        self._begin_busy_worker(worker, f"Checking tag formats across {len(photos):,} tagged photos...")
+
+    def _on_tag_upgrade_finished(self, result: UpgradeTagsResult) -> None:
+        self._end_busy_worker()
+        self._refresh_all_views()
+        up_cnt = len(result.upgraded)
+        skip_cnt = result.skipped
+        err_cnt = len(result.failed)
+        self.status_msg.setText(
+            f"Tag upgrade complete: {up_cnt:,} upgraded, {skip_cnt:,} already had both, {err_cnt:,} failed."
+        )
+        if err_cnt > 0:
+            for fp, ferr in result.failed:
+                logger.warning("Tag upgrade failed for %s: %s", fp, ferr)
+            dlg = SaveErrorReportDialog(up_cnt, result.failed, self)
+            dlg.exec()
+        else:
+            QMessageBox.information(
+                self,
+                "Face Tag Upgrade Complete",
+                f"Upgraded {up_cnt:,} photo(s) to include both MWG and Windows People face regions.\n"
+                f"{skip_cnt:,} photo(s) already had both formats and were left untouched.\n\n"
+                "Original file timestamps were strictly preserved.",
+            )
+
     def _run_scoped_metadata_write(self, photos: Sequence, scope_desc: str) -> None:
         if self._active_worker is not None:
             QMessageBox.information(self, "Busy", "Another background task is currently running.")
@@ -2095,6 +2836,8 @@ class MainWindow(QMainWindow):
             enabled_formats.append("Windows People Regions (XMP-MP)")
         if self.write_keywords:
             enabled_formats.append("person keyword tags")
+        if self.write_ignored_metadata:
+            enabled_formats.append("private ignored-face markers (XMP-aifacetagger)")
         formats_str = ", ".join(enabled_formats) if enabled_formats else "metadata"
 
         ans = QMessageBox.question(
@@ -2115,6 +2858,7 @@ class MainWindow(QMainWindow):
             write_mwg_regions=self.write_mwg_regions,
             write_mp_regions=self.write_mp_regions,
             write_keywords=self.write_keywords,
+            write_ignored_metadata=self.write_ignored_metadata,
             parent=self,
         )
         worker.progress.connect(self._on_worker_progress)
@@ -2129,7 +2873,11 @@ class MainWindow(QMainWindow):
 
     def _on_exiftool_install_finished(self, ok: bool, msg: str) -> None:
         self._end_busy_worker()
-        exif_ok = "ExifTool: Ready" if find_exiftool() else "ExifTool: Missing"
+        exif_ok = (
+            "ExifTool: Ready"
+            if find_exiftool(self.custom_exiftool_path or None)
+            else "ExifTool: Missing"
+        )
         if self.face_engine.active_provider != "Not initialized":
             self.provider_label.setText(
                 f"  Engine: {self.face_engine.active_provider}  |  {exif_ok}  "
@@ -2198,11 +2946,20 @@ class MainWindow(QMainWindow):
         self.btn_scan.setEnabled(False)
         self.btn_quick_scan.setEnabled(False)
         self.btn_folders.setEnabled(False)
+        self.btn_recalc.setEnabled(False)
+        self.btn_settings.setEnabled(False)
+        self.btn_view_pending.setEnabled(False)
         self.btn_save_tags.setEnabled(False)
+        self.clusters_view.btn_recluster.setEnabled(False)
+        self.photo_tagger.btn_save_photo.setEnabled(False)
+        if isinstance(worker, MetadataWriteWorker):
+            # Prevent mid-save face edits from being silently marked clean when write finishes
+            self.photo_tagger.setEnabled(False)
         self.progress_bar.setRange(0, 0)
         self.progress_bar.setVisible(True)
         self.btn_cancel.setVisible(True)
         self.status_msg.setText(initial_msg)
+        worker.finished.connect(worker.deleteLater)
         worker.start()
 
     def _end_busy_worker(self) -> None:
@@ -2210,9 +2967,19 @@ class MainWindow(QMainWindow):
         self.btn_scan.setEnabled(True)
         self.btn_quick_scan.setEnabled(True)
         self.btn_folders.setEnabled(True)
+        self.btn_recalc.setEnabled(True)
+        self.btn_settings.setEnabled(True)
+        self.clusters_view.btn_recluster.setEnabled(True)
+        self.photo_tagger.btn_save_photo.setEnabled(True)
+        self.photo_tagger.setEnabled(True)
         self.progress_bar.setVisible(False)
         self.btn_cancel.setVisible(False)
         self._refresh_status_stats()
+        if self._recalc_pending:
+            want_cluster = self._recalc_pending_cluster
+            self._recalc_pending = False
+            self._recalc_pending_cluster = False
+            self._trigger_recalculate(also_cluster=want_cluster)
 
     def _on_worker_progress(self, current: int, total: int, message: str) -> None:
         self.status_msg.setText(message)

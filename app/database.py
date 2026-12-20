@@ -9,6 +9,7 @@ rejections, cluster assignments, and dirty-flag tracking for metadata export.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import sqlite3
@@ -95,6 +96,7 @@ class PhotoSummary:
     confirmed_faces: int
     unassigned_faces: int
     first_face_thumb: Optional[str]
+    mtime: float = 0.0
 
 
 @dataclass
@@ -128,6 +130,7 @@ class FaceRecord:
     suggestion_score: float
     cluster_id: Optional[int]
     exclude_from_training: bool = False
+    photo_mtime: float = 0.0
 
 
 class ThumbDatabase:
@@ -186,8 +189,10 @@ class ThumbDatabase:
                 )
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
+
 
     def get(self, key: str) -> Optional[bytes]:
         row = self._get_conn().execute(
@@ -211,8 +216,10 @@ class ThumbDatabase:
                     )
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
+
 
     def close(self) -> None:
         conn: Optional[sqlite3.Connection] = getattr(self._local, "conn", None)
@@ -231,6 +238,7 @@ class FaceDatabase:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
         self._write_lock = threading.RLock()
+        self._conns: List[sqlite3.Connection] = []
         self._init_schema()
 
     def _get_conn(self) -> sqlite3.Connection:
@@ -248,13 +256,20 @@ class FaceDatabase:
             conn.execute("PRAGMA foreign_keys=ON;")
             conn.execute("PRAGMA busy_timeout=30000;")
             self._local.conn = conn
+            with self._write_lock:
+                self._conns.append(conn)
         return conn
 
     def close(self) -> None:
-        conn: Optional[sqlite3.Connection] = getattr(self._local, "conn", None)
-        if conn is not None:
-            conn.close()
-            self._local.conn = None
+        with self._write_lock:
+            conns = list(self._conns)
+            self._conns.clear()
+        for c in conns:
+            try:
+                c.close()
+            except Exception:
+                pass
+        self._local.conn = None
 
     def _init_schema(self) -> None:
         with self._write_lock:
@@ -341,6 +356,8 @@ class FaceDatabase:
                 CREATE INDEX IF NOT EXISTS idx_faces_suggested ON faces(suggested_person_id, status, suggestion_score DESC);
                 CREATE INDEX IF NOT EXISTS idx_faces_status ON faces(status);
                 CREATE INDEX IF NOT EXISTS idx_faces_cluster ON faces(cluster_id);
+                CREATE INDEX IF NOT EXISTS idx_faces_status_cluster ON faces(status, cluster_id);
+                CREATE INDEX IF NOT EXISTS idx_photos_mtime ON photos(mtime DESC);
                 CREATE INDEX IF NOT EXISTS idx_person_emb_person ON person_embeddings(person_id);
                 """
             )
@@ -359,6 +376,13 @@ class FaceDatabase:
                 conn.execute(
                     "ALTER TABLE faces ADD COLUMN exclude_from_training INTEGER NOT NULL DEFAULT 0"
                 )
+            photo_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(photos)").fetchall()
+            }
+            if "ignored_sig" not in photo_cols:
+                # Signature of the ignored-face markers last written to / read from the file
+                conn.execute("ALTER TABLE photos ADD COLUMN ignored_sig TEXT NULL")
 
     # ------------------------------------------------------------------
     # Embedding serialization helpers
@@ -470,6 +494,8 @@ class FaceDatabase:
                                     WHERE f.photo_id IN ({placeholders})
                                       AND f.status = 'confirmed'
                                       AND f.person_id IS NOT NULL
+                                      AND f.det_score > 0.0
+                                      AND f.exclude_from_training = 0
                                     """,
                                     id_chunk,
                                 ).fetchall()
@@ -546,8 +572,10 @@ class FaceDatabase:
 
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
+
 
         # Best-effort cleanup of cached face thumbnails (thumbs.db keys + legacy .jpg files)
         db_keys = [tp for tp in thumb_paths if tp.startswith("db:")]
@@ -580,32 +608,33 @@ class FaceDatabase:
         missing_ids: List[int] = []
         thumb_paths: List[str] = []
 
+        # Read photo paths & check os.path.isfile() OUTSIDE _write_lock so
+        # slow HDD/NAS stat calls never block DB writes across the app.
+        rows = self._get_conn().execute("SELECT id, path FROM photos").fetchall()
+        explicit_set = (
+            {os.path.normcase(os.path.normpath(os.path.abspath(p))) for p in photo_paths}
+            if photo_paths is not None
+            else None
+        )
+        for r in rows:
+            p_str = str(r["path"])
+            if explicit_set is not None:
+                if os.path.normcase(os.path.normpath(p_str)) not in explicit_set:
+                    continue
+            elif folder_paths is not None:
+                if not any(
+                    self._path_in_folder(p_str, fp, include_subfolders=True)
+                    for fp in folder_paths
+                ):
+                    continue
+            if not os.path.isfile(p_str):
+                missing_ids.append(int(r["id"]))
+
+        if not missing_ids:
+            return 0
+
         with self._write_lock:
             conn = self._get_conn()
-            rows = conn.execute("SELECT id, path FROM photos").fetchall()
-            explicit_set = (
-                {os.path.normcase(os.path.normpath(os.path.abspath(p))) for p in photo_paths}
-                if photo_paths is not None
-                else None
-            )
-
-            for r in rows:
-                p_str = str(r["path"])
-                if explicit_set is not None:
-                    if os.path.normcase(os.path.normpath(p_str)) not in explicit_set:
-                        continue
-                elif folder_paths is not None:
-                    if not any(
-                        self._path_in_folder(p_str, fp, include_subfolders=True)
-                        for fp in folder_paths
-                    ):
-                        continue
-                if not os.path.isfile(p_str):
-                    missing_ids.append(int(r["id"]))
-
-            if not missing_ids:
-                return 0
-
             conn.execute("BEGIN")
             try:
                 now = time.time()
@@ -620,6 +649,8 @@ class FaceDatabase:
                         WHERE f.photo_id IN ({placeholders})
                           AND f.status = 'confirmed'
                           AND f.person_id IS NOT NULL
+                          AND f.det_score > 0.0
+                          AND f.exclude_from_training = 0
                         """,
                         id_chunk,
                     ).fetchall()
@@ -655,8 +686,10 @@ class FaceDatabase:
                     conn.execute(f"DELETE FROM photos WHERE id IN ({placeholders})", id_chunk)
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
+
 
         db_keys = [tp for tp in thumb_paths if tp.startswith("db:")]
         disk_files = [tp for tp in thumb_paths if not tp.startswith("db:")]
@@ -715,6 +748,7 @@ class FaceDatabase:
                           AND f.status = 'confirmed'
                           AND f.person_id IS NOT NULL
                           AND f.det_score > 0.0
+                          AND f.exclude_from_training = 0
                         """,
                         id_chunk,
                     ).fetchall()
@@ -748,8 +782,10 @@ class FaceDatabase:
                     conn.execute(f"DELETE FROM photos WHERE id IN ({placeholders})", id_chunk)
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
+
 
         db_keys = [tp for tp in thumb_paths if tp.startswith("db:")]
         disk_files = [tp for tp in thumb_paths if not tp.startswith("db:")]
@@ -843,6 +879,14 @@ class FaceDatabase:
                             photo_id,
                         ),
                     )
+                    # Clear any people.cover_face_id pointing to faces about to be replaced
+                    conn.execute(
+                        """
+                        UPDATE people SET cover_face_id = NULL
+                        WHERE cover_face_id IN (SELECT id FROM faces WHERE photo_id = ?)
+                        """,
+                        (photo_id,),
+                    )
                     conn.execute("DELETE FROM faces WHERE photo_id = ?", (photo_id,))
                 else:
                     cur = conn.execute(
@@ -875,6 +919,8 @@ class FaceDatabase:
                     if person_name:
                         person_id = self._get_or_create_person_in_tx(conn, person_name)
                         status = "confirmed"
+                    elif fd.get("ignored"):
+                        status = "ignored"
 
                     cur_face = conn.execute(
                         """
@@ -912,7 +958,8 @@ class FaceDatabase:
                 conn.execute("COMMIT")
                 return photo_id
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
 
     @staticmethod
@@ -953,6 +1000,7 @@ class FaceDatabase:
                 p.path,
                 p.width,
                 p.height,
+                p.mtime,
                 p.dirty,
                 SUM(CASE WHEN f.id IS NOT NULL AND f.status != 'ignored' THEN 1 ELSE 0 END) AS total_faces,
                 SUM(CASE WHEN f.status = 'confirmed' THEN 1 ELSE 0 END) AS confirmed_faces,
@@ -961,11 +1009,22 @@ class FaceDatabase:
             FROM photos p
             LEFT JOIN faces f ON f.photo_id = p.id
         """
+        where_clauses: List[str] = []
         params: List = []
         q = search_query.strip()
         if q:
-            sql += " WHERE p.path LIKE ? COLLATE NOCASE"
+            where_clauses.append("p.path LIKE ? COLLATE NOCASE")
             params.append(f"%{q}%")
+        if filter_mode == "dirty":
+            where_clauses.append("p.dirty = 1")
+        if folder_path:
+            norm_f = os.path.normpath(os.path.abspath(folder_path))
+            pref = norm_f if norm_f.endswith(os.sep) else norm_f + os.sep
+            esc_pref = pref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            where_clauses.append("p.path LIKE ? ESCAPE '\\' COLLATE NOCASE")
+            params.append(f"{esc_pref}%")
+        if where_clauses:
+            sql += " WHERE " + " AND ".join(where_clauses)
         sql += " GROUP BY p.id"
 
         if filter_mode == "unassigned":
@@ -976,8 +1035,6 @@ class FaceDatabase:
             sql += " HAVING total_faces > 0"
         elif filter_mode == "fully_tagged":
             sql += " HAVING confirmed_faces > 0 AND unassigned_faces = 0"
-        elif filter_mode == "dirty":
-            sql += " HAVING p.dirty = 1"
 
         sql += " ORDER BY p.mtime DESC, p.path ASC"
         rows = self._get_conn().execute(sql, params).fetchall()
@@ -997,6 +1054,7 @@ class FaceDatabase:
                     confirmed_faces=int(r["confirmed_faces"] or 0),
                     unassigned_faces=int(r["unassigned_faces"] or 0),
                     first_face_thumb=str(r["first_face_thumb"]) if r["first_face_thumb"] else None,
+                    mtime=float(r["mtime"] or 0.0),
                 )
             )
         return results
@@ -1109,7 +1167,79 @@ class FaceDatabase:
                     )
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+
+    def get_dirty_photos_summary(self) -> List[Tuple[int, str, str, int]]:
+        """
+        Return all photos currently queued for metadata write (dirty = 1) as
+        (photo_id, photo_path, confirmed_names_csv, ignored_face_count).
+        """
+        rows = self._get_conn().execute(
+            """
+            SELECT
+                p.id,
+                p.path,
+                COALESCE(
+                    GROUP_CONCAT(
+                        DISTINCT CASE WHEN f.status = 'confirmed' THEN pe.name END
+                    ),
+                    ''
+                ) AS confirmed_names,
+                COALESCE(
+                    SUM(CASE WHEN f.status = 'ignored' THEN 1 ELSE 0 END),
+                    0
+                ) AS ignored_cnt
+            FROM photos p
+            LEFT JOIN faces f ON f.photo_id = p.id
+            LEFT JOIN people pe ON pe.id = f.person_id
+            WHERE p.dirty = 1
+            GROUP BY p.id
+            ORDER BY p.path ASC
+            """
+        ).fetchall()
+        return [
+            (
+                int(r["id"]),
+                str(r["path"]),
+                str(r["confirmed_names"] or ""),
+                int(r["ignored_cnt"] or 0),
+            )
+            for r in rows
+        ]
+
+    def clear_dirty_photos(self, photo_ids: Optional[Sequence[int]] = None) -> int:
+        """
+        Clear pending metadata write flag (dirty = 0) for specific photo IDs,
+        or for all dirty photos when photo_ids is None. Keeps all tags in SQLite.
+        """
+        with self._write_lock:
+            conn = self._get_conn()
+            conn.execute("BEGIN")
+            try:
+                if photo_ids is None:
+                    cur = conn.execute("UPDATE photos SET dirty = 0 WHERE dirty = 1")
+                    cleared = int(cur.rowcount or 0)
+                else:
+                    ids = [int(pid) for pid in photo_ids]
+                    if not ids:
+                        conn.execute("ROLLBACK")
+                        return 0
+                    cleared = 0
+                    for id_chunk in _chunked(ids):
+                        placeholders = ",".join("?" for _ in id_chunk)
+                        cur = conn.execute(
+                            f"UPDATE photos SET dirty = 0 WHERE id IN ({placeholders}) AND dirty = 1",
+                            id_chunk,
+                        )
+                        cleared += int(cur.rowcount or 0)
+                conn.execute("COMMIT")
+                return cleared
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
 
     @staticmethod
@@ -1155,7 +1285,8 @@ class FaceDatabase:
                 conn.execute("COMMIT")
                 return pid
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
 
     def get_person_by_id(self, person_id: int) -> Optional[PersonSummary]:
@@ -1279,8 +1410,10 @@ class FaceDatabase:
                 )
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
+
 
     def merge_people(self, source_person_id: int, target_person_id: int) -> None:
         """Merge source_person_id into target_person_id and delete source."""
@@ -1323,7 +1456,16 @@ class FaceDatabase:
                     """,
                     (source_person_id,),
                 )
-                # Remove any rejections for faces now confirmed as target
+                # Copy remaining rejections from source to target FIRST, then
+                # delete any rejections on faces now confirmed as target (prevents self-rejections)
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO face_rejections (face_id, person_id, rejected_at)
+                    SELECT face_id, ?, rejected_at FROM face_rejections
+                    WHERE person_id = ?
+                    """,
+                    (target_person_id, source_person_id),
+                )
                 conn.execute(
                     """
                     DELETE FROM face_rejections
@@ -1333,32 +1475,35 @@ class FaceDatabase:
                     """,
                     (target_person_id, target_person_id),
                 )
-                # Copy remaining rejections from source to target
-                conn.execute(
-                    """
-                    INSERT OR IGNORE INTO face_rejections (face_id, person_id, rejected_at)
-                    SELECT face_id, ?, rejected_at FROM face_rejections
-                    WHERE person_id = ?
-                    """,
-                    (target_person_id, source_person_id),
-                )
-                # Preserve cover if target has none
+                # Preserve cover_face_id and avatar_thumb_key if target has none
                 src_row = conn.execute(
-                    "SELECT cover_face_id FROM people WHERE id = ?", (source_person_id,)
+                    "SELECT cover_face_id, avatar_thumb_key FROM people WHERE id = ?",
+                    (source_person_id,),
                 ).fetchone()
-                if src_row and src_row["cover_face_id"] is not None:
-                    conn.execute(
-                        """
-                        UPDATE people SET cover_face_id = ?
-                        WHERE id = ? AND cover_face_id IS NULL
-                        """,
-                        (src_row["cover_face_id"], target_person_id),
-                    )
+                if src_row:
+                    if src_row["cover_face_id"] is not None:
+                        conn.execute(
+                            """
+                            UPDATE people SET cover_face_id = ?
+                            WHERE id = ? AND cover_face_id IS NULL
+                            """,
+                            (src_row["cover_face_id"], target_person_id),
+                        )
+                    if src_row["avatar_thumb_key"]:
+                        conn.execute(
+                            """
+                            UPDATE people SET avatar_thumb_key = ?
+                            WHERE id = ? AND (avatar_thumb_key IS NULL OR avatar_thumb_key = '')
+                            """,
+                            (src_row["avatar_thumb_key"], target_person_id),
+                        )
                 conn.execute("DELETE FROM people WHERE id = ?", (source_person_id,))
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
+
 
     def delete_person(self, person_id: int) -> None:
         """Delete a person and reset their confirmed/suggested faces to unassigned."""
@@ -1388,8 +1533,10 @@ class FaceDatabase:
                 conn.execute("DELETE FROM people WHERE id = ?", (person_id,))
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
+
 
     # ------------------------------------------------------------------
     # Face queries & state transitions
@@ -1405,7 +1552,8 @@ class FaceDatabase:
             f.status,
             f.suggested_person_id, spe.name AS suggested_person_name,
             f.suggestion_score, f.cluster_id,
-            f.exclude_from_training
+            f.exclude_from_training,
+            p.mtime AS photo_mtime
         FROM faces f
         JOIN photos p ON p.id = f.photo_id
         LEFT JOIN people pe ON pe.id = f.person_id
@@ -1442,6 +1590,7 @@ class FaceDatabase:
             suggestion_score=float(row["suggestion_score"] or 0.0),
             cluster_id=int(row["cluster_id"]) if row["cluster_id"] is not None else None,
             exclude_from_training=bool(row["exclude_from_training"]),
+            photo_mtime=float(row["photo_mtime"] or 0.0),
         )
 
     def get_faces_for_photo(self, photo_id: int) -> List[FaceRecord]:
@@ -1608,7 +1757,8 @@ class FaceDatabase:
                 conn.execute("COMMIT")
                 return len(ids)
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
 
     def reject_suggestions(self, face_ids: Sequence[int], person_id: int) -> int:
@@ -1641,7 +1791,8 @@ class FaceDatabase:
                 conn.execute("COMMIT")
                 return len(ids)
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
 
     def unassign_faces(self, face_ids: Sequence[int]) -> int:
@@ -1707,10 +1858,13 @@ class FaceDatabase:
                 conn.execute("COMMIT")
                 return len(ids)
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
 
-    def ignore_faces(self, face_ids: Sequence[int]) -> int:
+    def ignore_faces(
+        self, face_ids: Sequence[int], mark_dirty_for_ignores: bool = True
+    ) -> int:
         if not face_ids:
             return 0
         ids = [int(fid) for fid in face_ids]
@@ -1720,16 +1874,28 @@ class FaceDatabase:
             try:
                 for id_chunk in _chunked(ids):
                     placeholders = ",".join("?" for _ in id_chunk)
-                    conn.execute(
-                        f"""
-                        UPDATE photos SET dirty = 1
-                        WHERE id IN (
-                            SELECT DISTINCT photo_id FROM faces
-                            WHERE id IN ({placeholders}) AND status = 'confirmed'
+                    if mark_dirty_for_ignores:
+                        conn.execute(
+                            f"""
+                            UPDATE photos SET dirty = 1
+                            WHERE id IN (
+                                SELECT DISTINCT photo_id FROM faces
+                                WHERE id IN ({placeholders})
+                            )
+                            """,
+                            id_chunk,
                         )
-                        """,
-                        id_chunk,
-                    )
+                    else:
+                        conn.execute(
+                            f"""
+                            UPDATE photos SET dirty = 1
+                            WHERE id IN (
+                                SELECT DISTINCT photo_id FROM faces
+                                WHERE id IN ({placeholders}) AND status = 'confirmed'
+                            )
+                            """,
+                            id_chunk,
+                        )
                     conn.execute(
                         f"""
                         UPDATE people SET cover_face_id = NULL
@@ -1750,10 +1916,13 @@ class FaceDatabase:
                 conn.execute("COMMIT")
                 return len(ids)
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
 
-    def restore_ignored_faces(self, face_ids: Sequence[int]) -> int:
+    def restore_ignored_faces(
+        self, face_ids: Sequence[int], mark_dirty_for_ignores: bool = True
+    ) -> int:
         if not face_ids:
             return 0
         ids = [int(fid) for fid in face_ids]
@@ -1763,6 +1932,17 @@ class FaceDatabase:
             try:
                 for id_chunk in _chunked(ids):
                     placeholders = ",".join("?" for _ in id_chunk)
+                    if mark_dirty_for_ignores:
+                        conn.execute(
+                            f"""
+                            UPDATE photos SET dirty = 1
+                            WHERE id IN (
+                                SELECT DISTINCT photo_id FROM faces
+                                WHERE id IN ({placeholders}) AND status = 'ignored'
+                            )
+                            """,
+                            id_chunk,
+                        )
                     conn.execute(
                         f"""
                         UPDATE faces SET status = 'unassigned'
@@ -1772,9 +1952,267 @@ class FaceDatabase:
                     )
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
+
             return len(ids)
+
+    @staticmethod
+    def _ignored_signature(
+        width: int,
+        height: int,
+        ignored_boxes: Sequence[Tuple[float, float, float, float]],
+        untagged_count: int,
+    ) -> str:
+        """Stable signature of the ignored-face markers a photo should carry ('' = none)."""
+        if not ignored_boxes:
+            return ""
+        w = float(max(1, width))
+        h = float(max(1, height))
+        parts = sorted(
+            f"{x1 / w:.2f},{y1 / h:.2f},{x2 / w:.2f},{y2 / h:.2f}"
+            for (x1, y1, x2, y2) in ignored_boxes
+        )
+        flag = 1 if untagged_count == 0 else 0
+        raw = "|".join(parts) + f"|U{flag}"
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+    def _compute_ignored_signatures(self, photo_ids: Sequence[int]) -> Dict[int, str]:
+        """Compute the current expected ignored-marker signature for each photo id."""
+        out: Dict[int, str] = {}
+        ids = [int(i) for i in photo_ids]
+        conn = self._get_conn()
+        for id_chunk in _chunked(ids):
+            placeholders = ",".join("?" for _ in id_chunk)
+            dims = {
+                int(r["id"]): (int(r["width"]), int(r["height"]))
+                for r in conn.execute(
+                    f"SELECT id, width, height FROM photos WHERE id IN ({placeholders})",
+                    id_chunk,
+                ).fetchall()
+            }
+            boxes: Dict[int, List[Tuple[float, float, float, float]]] = {}
+            untagged: Dict[int, int] = {}
+            for r in conn.execute(
+                f"""
+                SELECT photo_id, status, bbox_x1, bbox_y1, bbox_x2, bbox_y2
+                FROM faces
+                WHERE photo_id IN ({placeholders})
+                  AND status IN ('ignored', 'unassigned', 'suggested')
+                """,
+                id_chunk,
+            ).fetchall():
+                pid = int(r["photo_id"])
+                if r["status"] == "ignored":
+                    boxes.setdefault(pid, []).append(
+                        (
+                            float(r["bbox_x1"]),
+                            float(r["bbox_y1"]),
+                            float(r["bbox_x2"]),
+                            float(r["bbox_y2"]),
+                        )
+                    )
+                else:
+                    untagged[pid] = untagged.get(pid, 0) + 1
+            for pid in id_chunk:
+                w, h = dims.get(pid, (0, 0))
+                out[pid] = self._ignored_signature(
+                    w, h, boxes.get(pid, []), untagged.get(pid, 0)
+                )
+        return out
+
+    def record_ignored_signatures(self, photo_ids: Sequence[int]) -> None:
+        """Remember that these photos' files now match their current ignored faces."""
+        ids = [int(i) for i in photo_ids]
+        if not ids:
+            return
+        sigs = self._compute_ignored_signatures(ids)
+        with self._write_lock:
+            conn = self._get_conn()
+            conn.execute("BEGIN")
+            try:
+                conn.executemany(
+                    "UPDATE photos SET ignored_sig = ? WHERE id = ?",
+                    [(sig, pid) for pid, sig in sigs.items()],
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+    def get_photos_needing_ignore_write(self) -> Tuple[List[PhotoRecord], int]:
+        """
+        Return (photos whose file markers are out of date, total photos with ignored faces).
+        A photo needs a write when its current ignored faces differ from what was last
+        written to (or read from) the file, including stale markers that must be cleared.
+        """
+        conn = self._get_conn()
+        with_ignored = {
+            int(r["photo_id"])
+            for r in conn.execute(
+                "SELECT DISTINCT photo_id FROM faces WHERE status = 'ignored'"
+            ).fetchall()
+        }
+        stale = {
+            int(r["id"])
+            for r in conn.execute(
+                "SELECT id FROM photos WHERE ignored_sig IS NOT NULL AND ignored_sig != ''"
+            ).fetchall()
+        }
+        candidates = sorted(with_ignored | stale)
+        if not candidates:
+            return [], 0
+        current = self._compute_ignored_signatures(candidates)
+        stored: Dict[int, str] = {}
+        for id_chunk in _chunked(candidates):
+            placeholders = ",".join("?" for _ in id_chunk)
+            for r in conn.execute(
+                f"SELECT id, ignored_sig FROM photos WHERE id IN ({placeholders})",
+                id_chunk,
+            ).fetchall():
+                stored[int(r["id"])] = str(r["ignored_sig"] or "")
+        need_ids = [pid for pid in candidates if current.get(pid, "") != stored.get(pid, "")]
+        photos = self.get_dirty_photos(photo_ids=need_ids, include_clean_if_explicit_ids=True)
+        return photos, len(with_ignored)
+
+    def mark_photos_dirty(self, photo_ids: Sequence[int]) -> int:
+        ids = [int(i) for i in photo_ids]
+        if not ids:
+            return 0
+        total = 0
+        with self._write_lock:
+            conn = self._get_conn()
+            conn.execute("BEGIN")
+            try:
+                for id_chunk in _chunked(ids):
+                    placeholders = ",".join("?" for _ in id_chunk)
+                    cur = conn.execute(
+                        f"UPDATE photos SET dirty = 1 WHERE id IN ({placeholders})",
+                        id_chunk,
+                    )
+                    total += int(cur.rowcount or 0)
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+        return total
+
+    def get_photos_with_ignored_faces(self) -> List[PhotoRecord]:
+        """Return all photos that currently contain at least one ignored face."""
+        rows = self._get_conn().execute(
+            """
+            SELECT DISTINCT p.id, p.path, p.file_size, p.mtime, p.width, p.height,
+                   p.existing_keywords, p.existing_people, p.dirty
+            FROM photos p
+            JOIN faces f ON f.photo_id = p.id
+            WHERE f.status = 'ignored'
+            ORDER BY p.id ASC
+            """
+        ).fetchall()
+        return [
+            PhotoRecord(
+                id=int(r["id"]),
+                path=str(r["path"]),
+                file_size=int(r["file_size"]),
+                mtime=float(r["mtime"]),
+                width=int(r["width"]),
+                height=int(r["height"]),
+                existing_keywords=json.loads(r["existing_keywords"] or "[]"),
+                existing_people=json.loads(r["existing_people"] or "[]"),
+                dirty=bool(r["dirty"]),
+            )
+            for r in rows
+        ]
+
+    def mark_ignored_photos_dirty(self) -> int:
+        """Mark all photos containing at least one ignored face as dirty = 1."""
+        with self._write_lock:
+            conn = self._get_conn()
+            conn.execute("BEGIN")
+            try:
+                cur = conn.execute(
+                    """
+                    UPDATE photos SET dirty = 1
+                    WHERE id IN (
+                        SELECT DISTINCT photo_id FROM faces WHERE status = 'ignored'
+                    )
+                    """
+                )
+                conn.execute("COMMIT")
+                return int(cur.rowcount or 0)
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+    def detach_faces_from_cluster(
+        self,
+        face_ids: Sequence[int],
+        rejected_person_name: Optional[str] = None,
+    ) -> int:
+        """
+        Remove faces from their current unnamed cluster (sets cluster_id = NULL)
+        without ignoring or deleting them. Optionally records a rejection for the
+        cluster's suggested person so those faces are not immediately re-suggested
+        as that person.
+        """
+        if not face_ids:
+            return 0
+        ids = [int(fid) for fid in face_ids]
+        now = time.time()
+        with self._write_lock:
+            conn = self._get_conn()
+            conn.execute("BEGIN")
+            try:
+                rej_pid: Optional[int] = None
+                if rejected_person_name and rejected_person_name.strip():
+                    row = conn.execute(
+                        "SELECT id FROM people WHERE LOWER(name) = LOWER(?) LIMIT 1",
+                        (rejected_person_name.strip(),),
+                    ).fetchone()
+                    if row is not None:
+                        rej_pid = int(row["id"])
+
+                for id_chunk in _chunked(ids):
+                    placeholders = ",".join("?" for _ in id_chunk)
+                    conn.execute(
+                        f"""
+                        UPDATE faces
+                        SET cluster_id = NULL
+                        WHERE id IN ({placeholders})
+                          AND status IN ('unassigned', 'suggested')
+                        """,
+                        id_chunk,
+                    )
+                    if rej_pid is not None:
+                        conn.executemany(
+                            """
+                            INSERT OR IGNORE INTO face_rejections (face_id, person_id, rejected_at)
+                            VALUES (?, ?, ?)
+                            """,
+                            [(fid, rej_pid, now) for fid in id_chunk],
+                        )
+                        conn.execute(
+                            f"""
+                            UPDATE faces
+                            SET suggested_person_id = NULL,
+                                suggestion_score = 0.0,
+                                status = 'unassigned'
+                            WHERE id IN ({placeholders})
+                              AND suggested_person_id = ?
+                              AND status IN ('unassigned', 'suggested')
+                            """,
+                            [*id_chunk, rej_pid],
+                        )
+                conn.execute("COMMIT")
+                return len(ids)
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
 
     def get_photo_by_id(self, photo_id: int) -> Optional[PhotoRecord]:
         row = self._get_conn().execute(
@@ -1840,7 +2278,8 @@ class FaceDatabase:
                 conn.execute("COMMIT")
                 return face_id
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
 
     def delete_face(self, face_id: int, thumb_db: Optional[ThumbDatabase] = None) -> bool:
@@ -1869,8 +2308,10 @@ class FaceDatabase:
                     conn.execute("UPDATE photos SET dirty = 1 WHERE id = ?", (photo_id,))
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
+
 
         if thumb_path.startswith("db:") and thumb_db is not None:
             try:
@@ -1905,8 +2346,10 @@ class FaceDatabase:
                     )
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
+
         return len(ids)
 
     def get_confirmed_embeddings_by_person(
@@ -1980,7 +2423,7 @@ class FaceDatabase:
         ids = [int(fid) for fid in face_ids]
         conn = self._get_conn()
         found_ids: List[int] = []
-        vecs: List[np.ndarray] = []
+        blobs: List[bytes] = []
         for id_chunk in _chunked(ids):
             placeholders = ",".join("?" for _ in id_chunk)
             rows = conn.execute(
@@ -1989,10 +2432,12 @@ class FaceDatabase:
             ).fetchall()
             for r in rows:
                 found_ids.append(int(r["id"]))
-                vecs.append(self.decode_embedding(r["embedding"]))
+                blobs.append(r["embedding"])
         if not found_ids:
             return [], np.empty((0, self.EMBEDDING_DIM), dtype=np.float32)
-        matrix = np.vstack(vecs).astype(np.float32)
+        matrix = np.empty((len(blobs), self.EMBEDDING_DIM), dtype=np.float32)
+        for i, b in enumerate(blobs):
+            matrix[i] = np.frombuffer(b, dtype=np.float32)
         return found_ids, matrix
 
     def get_candidate_unassigned_embeddings(self) -> Tuple[List[int], np.ndarray]:
@@ -2011,9 +2456,51 @@ class FaceDatabase:
         if not rows:
             return [], np.empty((0, self.EMBEDDING_DIM), dtype=np.float32)
         face_ids = [int(r["id"]) for r in rows]
-        matrix = np.vstack([self.decode_embedding(r["embedding"]) for r in rows]).astype(
-            np.float32
-        )
+        matrix = np.empty((len(rows), self.EMBEDDING_DIM), dtype=np.float32)
+        for i, r in enumerate(rows):
+            matrix[i] = np.frombuffer(r["embedding"], dtype=np.float32)
+        return face_ids, matrix
+
+    def get_confirmed_embeddings_for_person(
+        self, person_id: int
+    ) -> Tuple[List[int], np.ndarray]:
+        """Return (face_ids, embeddings_matrix) for a person's confirmed AI-detected faces."""
+        rows = self._get_conn().execute(
+            """
+            SELECT id, embedding
+            FROM faces
+            WHERE person_id = ? AND status = 'confirmed' AND det_score > 0.0
+            ORDER BY id ASC
+            """,
+            (int(person_id),),
+        ).fetchall()
+        if not rows:
+            return [], np.empty((0, self.EMBEDDING_DIM), dtype=np.float32)
+        face_ids = [int(r["id"]) for r in rows]
+        matrix = np.empty((len(rows), self.EMBEDDING_DIM), dtype=np.float32)
+        for i, r in enumerate(rows):
+            matrix[i] = np.frombuffer(r["embedding"], dtype=np.float32)
+        return face_ids, matrix
+
+    def get_suggested_embeddings_for_person(
+        self, person_id: int
+    ) -> Tuple[List[int], np.ndarray]:
+        """Return (face_ids, embeddings_matrix) for a person's pending suggested AI-detected faces."""
+        rows = self._get_conn().execute(
+            """
+            SELECT id, embedding
+            FROM faces
+            WHERE suggested_person_id = ? AND status = 'suggested' AND det_score > 0.0
+            ORDER BY id ASC
+            """,
+            (int(person_id),),
+        ).fetchall()
+        if not rows:
+            return [], np.empty((0, self.EMBEDDING_DIM), dtype=np.float32)
+        face_ids = [int(r["id"]) for r in rows]
+        matrix = np.empty((len(rows), self.EMBEDDING_DIM), dtype=np.float32)
+        for i, r in enumerate(rows):
+            matrix[i] = np.frombuffer(r["embedding"], dtype=np.float32)
         return face_ids, matrix
 
     def get_all_rejections(self) -> Set[Tuple[int, int]]:
@@ -2021,6 +2508,17 @@ class FaceDatabase:
             "SELECT face_id, person_id FROM face_rejections"
         ).fetchall()
         return {(int(r["face_id"]), int(r["person_id"])) for r in rows}
+
+    def get_suggested_person_map(self) -> Dict[int, int]:
+        """Return {face_id: suggested_person_id} for all above-threshold suggested faces."""
+        rows = self._get_conn().execute(
+            """
+            SELECT id, suggested_person_id
+            FROM faces
+            WHERE status = 'suggested' AND suggested_person_id IS NOT NULL
+            """
+        ).fetchall()
+        return {int(r["id"]): int(r["suggested_person_id"]) for r in rows}
 
     def apply_suggestions(self, suggestions: Dict[int, Tuple[int, float]]) -> None:
         """
@@ -2043,14 +2541,25 @@ class FaceDatabase:
                         """
                         UPDATE faces
                         SET status = 'suggested', suggested_person_id = ?, suggestion_score = ?
-                        WHERE id = ? AND status = 'unassigned'
+                        WHERE id = ?
+                          AND status = 'unassigned'
+                          AND EXISTS (SELECT 1 FROM people WHERE id = ?)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM face_rejections
+                              WHERE face_id = faces.id AND person_id = ?
+                          )
                         """,
-                        [(pid, float(score), fid) for fid, (pid, score) in suggestions.items()],
+                        [
+                            (pid, float(score), fid, pid, pid)
+                            for fid, (pid, score) in suggestions.items()
+                        ],
                     )
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
+
 
     def apply_clusters(self, cluster_map: Dict[int, int]) -> None:
         """Update cluster_id for unassigned/suggested faces."""
@@ -2071,46 +2580,52 @@ class FaceDatabase:
                     )
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
+
 
     def get_library_stats(self) -> Dict[str, int]:
         conn = self._get_conn()
-        photos = conn.execute("SELECT COUNT(*) AS c FROM photos").fetchone()["c"]
+        p_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_photos,
+                COALESCE(SUM(CASE WHEN dirty = 1 THEN 1 ELSE 0 END), 0) AS dirty_photos
+            FROM photos
+            """
+        ).fetchone()
         people = conn.execute("SELECT COUNT(*) AS c FROM people").fetchone()["c"]
-        confirmed = conn.execute(
-            "SELECT COUNT(*) AS c FROM faces WHERE status = 'confirmed'"
-        ).fetchone()["c"]
-        suggested = conn.execute(
-            "SELECT COUNT(*) AS c FROM faces WHERE status = 'suggested'"
-        ).fetchone()["c"]
-        unassigned = conn.execute(
-            "SELECT COUNT(*) AS c FROM faces WHERE status IN ('unassigned', 'suggested')"
-        ).fetchone()["c"]
-        named_clusters = conn.execute(
-            "SELECT COUNT(DISTINCT cluster_id) AS c FROM faces "
-            "WHERE status IN ('unassigned', 'suggested') AND cluster_id IS NOT NULL AND cluster_id >= 0"
-        ).fetchone()["c"]
-        singleton_clusters = conn.execute(
-            "SELECT COUNT(*) AS c FROM faces "
-            "WHERE status IN ('unassigned', 'suggested') AND (cluster_id IS NULL OR cluster_id < 0)"
-        ).fetchone()["c"]
-        clusters = int(named_clusters) + int(singleton_clusters)
-        ignored = conn.execute(
-            "SELECT COUNT(*) AS c FROM faces WHERE status = 'ignored'"
-        ).fetchone()["c"]
-        dirty = conn.execute(
-            "SELECT COUNT(*) AS c FROM photos WHERE dirty = 1"
-        ).fetchone()["c"]
+        f_row = conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN status = 'confirmed' THEN 1 ELSE 0 END), 0) AS confirmed,
+                COALESCE(SUM(CASE WHEN status = 'suggested' THEN 1 ELSE 0 END), 0) AS suggested,
+                COALESCE(SUM(CASE WHEN status IN ('unassigned', 'suggested') THEN 1 ELSE 0 END), 0) AS unassigned,
+                COALESCE(SUM(CASE WHEN status = 'ignored' THEN 1 ELSE 0 END), 0) AS ignored,
+                COUNT(DISTINCT CASE
+                    WHEN status IN ('unassigned', 'suggested')
+                         AND cluster_id IS NOT NULL AND cluster_id >= 0
+                    THEN cluster_id END
+                ) AS named_clusters,
+                COALESCE(SUM(CASE
+                    WHEN status IN ('unassigned', 'suggested')
+                         AND (cluster_id IS NULL OR cluster_id < 0)
+                    THEN 1 ELSE 0 END
+                ), 0) AS singleton_clusters
+            FROM faces
+            """
+        ).fetchone()
+        clusters = int(f_row["named_clusters"] or 0) + int(f_row["singleton_clusters"] or 0)
         return {
-            "photos": int(photos),
-            "people": int(people),
-            "confirmed": int(confirmed),
-            "suggested": int(suggested),
-            "unassigned": int(unassigned),
-            "clusters": int(clusters),
-            "ignored": int(ignored),
-            "dirty": int(dirty),
+            "photos": int(p_row["total_photos"] or 0),
+            "people": int(people or 0),
+            "confirmed": int(f_row["confirmed"] or 0),
+            "suggested": int(f_row["suggested"] or 0),
+            "unassigned": int(f_row["unassigned"] or 0),
+            "clusters": clusters,
+            "ignored": int(f_row["ignored"] or 0),
+            "dirty": int(p_row["dirty_photos"] or 0),
         }
 
     def get_all_photos_for_keyword_cleanup(self) -> List[Tuple[int, str, List[str]]]:
@@ -2179,5 +2694,21 @@ class FaceDatabase:
                 )
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
+
+
+    def get_confirmed_photos_for_upgrade(self) -> List[PhotoRecord]:
+        """Return all library photos that have at least one confirmed face tag."""
+        rows = self._get_conn().execute(
+            """
+            SELECT DISTINCT p.id, p.path, p.file_size, p.mtime, p.width, p.height,
+                   p.existing_keywords, p.existing_people, p.dirty
+            FROM photos p
+            JOIN faces f ON f.photo_id = p.id
+            WHERE f.status = 'confirmed' AND f.person_id IS NOT NULL
+            ORDER BY p.path ASC
+            """
+        ).fetchall()
+        return [self._row_to_photo(r) for r in rows]
